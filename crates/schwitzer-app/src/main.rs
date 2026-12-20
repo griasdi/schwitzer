@@ -12,6 +12,7 @@ mod app;
 mod brand;
 mod bridge;
 mod debug;
+mod lanes;
 mod mcp;
 mod omp_plugin;
 mod sessions;

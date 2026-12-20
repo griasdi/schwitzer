@@ -55,6 +55,7 @@ use self::revisions::TaskPage;
 use self::rooms::Rooms;
 use crate::bridge::{self, ClientKey, call};
 use crate::debug;
+use crate::lanes::FastLane;
 use crate::mcp::{self, McpStatus};
 use crate::omp_plugin::PluginState;
 use crate::sessions::{self, LocalSession};
@@ -573,9 +574,9 @@ pub struct App {
     published: HashMap<RoomId, Vec<SessionInfo>>,
     mcp: Option<McpStatus>,
     mcp_token: Option<String>,
-    /// The copy of this member's fast lanes that the MCP tools read; [`App::change_lanes`] keeps
-    /// it in step with the settings.
-    fast_lane: mcp::FastLane,
+    /// This member's fast lanes, the one live copy, shared with the MCP tools; `save_settings`
+    /// writes it into the settings.
+    fast_lane: FastLane,
     /// Shared repos with the omp plugin installed, and how it compares with this app's.
     plugins: BTreeMap<PathBuf, PluginState>,
     /// Repos whose automatic update failed; not retried until their plugin changes state or
@@ -615,7 +616,7 @@ impl App {
         let unreadable = matches!(problem, Some(settings::LoadProblem::Unreadable(_)));
         let saved_before = settings.clone();
         let first_start = !unreadable && settings.projects_dirs.is_none();
-        let fast_lane = mcp::FastLane::new(settings.lanes.clone());
+        let fast_lane = FastLane::new(settings.lanes.clone());
         if settings.projects_dirs.is_none() {
             settings.projects_dirs = Some(
                 settings::home_dir()
@@ -915,8 +916,9 @@ impl App {
                 self.mcp = Some(status);
                 Task::none()
             }
-            Message::Mcp(mcp::McpEvent::FastLaneTask { room, task, on }) => {
-                self.plugin_fast_lane_task(room, task, on)
+            Message::Mcp(mcp::McpEvent::LanesChanged) => {
+                self.save_settings();
+                Task::none()
             }
             Message::Noop => Task::none(),
             Message::OpenLink(url) => {
@@ -1560,7 +1562,7 @@ impl App {
                     .then(|| self.selected_project().map(|p| p.id))
                     .flatten();
                 let projects_gone = self.settings.forget_deleted_projects(&id, &state.projects);
-                let lanes_changed = self.change_lanes(|lanes| {
+                let lanes_changed = self.fast_lane.change(|lanes| {
                     let projects_gone = lanes.forget_deleted_projects(&id, &state.projects);
                     let tasks_settled = lanes.forget_settled(&id, &state.tasks);
                     projects_gone || tasks_settled
@@ -1646,7 +1648,7 @@ impl App {
             self.select(first);
         }
         let joined: Vec<RoomId> = self.rooms.ids().collect();
-        self.change_lanes(|lanes| lanes.retain_rooms(&joined));
+        self.fast_lane.change(|lanes| lanes.retain_rooms(&joined));
         self.settings
             .retain_rooms(self.rooms.iter().map(|(id, key, _)| (id, key.to_string())));
         self.save_settings();
@@ -1681,6 +1683,7 @@ impl App {
     /// Changed repos or a changed MCP port also rewrite the omp plugins. On the first-start page
     /// the projects folders and the entered WSL distros are held back.
     fn save_settings(&mut self) {
+        self.settings.lanes = self.fast_lane.snapshot();
         // On the first-start page the folders wait for the member's confirmation.
         let on_disk = if self.page == Page::FirstStart {
             Cow::Owned(Settings {

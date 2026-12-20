@@ -56,7 +56,7 @@ pub fn view<'a>(
             ));
         }
         if editable {
-            let on = app.settings.lanes.task(&state.id, n);
+            let on = app.fast_lane.task(&state.id, n);
             let tip = if on {
                 "In the fast lane: you can decide it from omp too (/schwitzer decide). To plan \
                  and build it in omp, run /schwitzer fast with its number. Press to take it out"
@@ -115,7 +115,7 @@ pub fn view<'a>(
                     task,
                     app.client.member(),
                     None,
-                    app.settings.lanes.task(&state.id, n)
+                    app.fast_lane.task(&state.id, n)
                 ),
                 icons
             ]

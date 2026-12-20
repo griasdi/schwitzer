@@ -100,7 +100,8 @@ pub struct Settings {
     /// parse is dropped on load.
     #[serde(with = "key_set", skip_serializing_if = "BTreeSet::is_empty")]
     pub commit_trailers: BTreeSet<ProjectKey>,
-    /// The fast lanes of this member, `fast_lane` and `fast_lane_tasks` in the file.
+    /// The fast lanes of this member, `fast_lane` and `fast_lane_tasks` in the file; written
+    /// from `App::fast_lane` by `save_settings`; read once at start.
     #[serde(flatten)]
     pub lanes: Lanes,
     /// Per room, the project last picked in it; the app shows it again after a restart.

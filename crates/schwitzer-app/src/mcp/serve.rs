@@ -19,7 +19,8 @@ use schwitzer_client::Client;
 use tokio_util::sync::CancellationToken;
 
 use super::tools::Tools;
-use super::{FastLane, McpEvent, McpStatus};
+use super::{McpEvent, McpStatus};
+use crate::lanes::FastLane;
 
 /// Largest accepted POST body.
 const MAX_BODY_BYTES: usize = 256 * 1024;

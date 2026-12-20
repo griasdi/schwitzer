@@ -26,9 +26,10 @@ use schwitzer_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{FastLane, McpEvent};
+use super::McpEvent;
 use crate::app::logic;
 use crate::debug;
+use crate::lanes::{self, FastLane, OmpAction};
 use crate::sessions;
 
 /// Longest a tool call runs; a stuck server fails the call, not the agent.
@@ -574,26 +575,15 @@ fn work_name(work: Work) -> &'static str {
     }
 }
 
-/// Whether omp may make `decision` on task `number` of `room`: approving a plan and sending one
-/// back always, everything else only in the fast lane.
-fn require_decision_lane(
+/// Refuses unless omp may do `action` on task `number` of `room` ([`FastLane::permits`]).
+fn require_lane(
     lanes: &FastLane,
     room: &RoomRef,
     number: u64,
-    decision: Decision,
+    action: OmpAction,
 ) -> Result<(), String> {
-    if matches!(decision, Decision::Approve | Decision::Replan) {
-        Ok(())
-    } else {
-        require_lane(lanes, room, number)
-    }
-}
-
-/// Refuses unless task `number` of `room` is in the fast lane, by itself or through its
-/// project (when the client knows the task).
-fn require_lane(lanes: &FastLane, room: &RoomRef, number: u64) -> Result<(), String> {
     let task = room.task(number);
-    if lanes.covers(&room.id, number, task.map(|t| t.project)) {
+    if lanes.permits(&room.id, number, task.map(|t| t.project), action) {
         return Ok(());
     }
     let project = task.map_or_else(
@@ -619,11 +609,7 @@ fn decision_rows(room: &RoomRef, lanes: &FastLane, task: Option<u64>) -> Vec<Val
         .filter(|t| lanes.covers(&room.id, t.number, Some(t.project)))
         .filter(|t| match task {
             Some(n) => t.number == n,
-            None => {
-                t.stage == Stage::Proposed
-                    || t.allows(Decision::Approve)
-                    || (t.is_open() && !t.suggestions.is_empty())
-            }
+            None => lanes::waits_for_human(t),
         })
         .collect();
     tasks.sort_by_key(|t| t.number);
@@ -1430,7 +1416,12 @@ impl Tools {
         Self::bounded(async {
             let room = self.room(args.room.as_deref())?;
             let decision = Decision::from(args.decision);
-            require_decision_lane(&self.fast_lane, &room, args.task, decision)?;
+            require_lane(
+                &self.fast_lane,
+                &room,
+                args.task,
+                OmpAction::Decide(decision),
+            )?;
             self.answer_task(
                 &room,
                 Request::Decide {
@@ -1486,8 +1477,7 @@ impl Tools {
     ) -> CallToolResult {
         Self::bounded(async {
             let room = self.room(args.room.as_deref())?;
-            // Applying or discarding is no approval: it needs the fast lane.
-            require_lane(&self.fast_lane, &room, args.task)?;
+            require_lane(&self.fast_lane, &room, args.task, OmpAction::Settle)?;
             let request = if args.apply {
                 Request::ApplySuggestion {
                     room: room.id,
@@ -1517,11 +1507,7 @@ impl Tools {
                 .change(|lanes| lanes.set_task(&room.id, args.task, args.on));
             self.events
                 .clone()
-                .send(McpEvent::FastLaneTask {
-                    room: room.id,
-                    task: args.task,
-                    on: args.on,
-                })
+                .send(McpEvent::LanesChanged)
                 .await
                 .map_err(|_| "The Schwitzer app is closing.".to_owned())?;
             Ok(if args.on {
@@ -1816,15 +1802,17 @@ mod tests {
             state: None,
         };
         let lanes = FastLane::default();
-        let allowed =
-            |room: &RoomRef, decision| require_decision_lane(&lanes, room, 7, decision).is_ok();
+        let allowed = |room: &RoomRef, decision| {
+            require_lane(&lanes, room, 7, OmpAction::Decide(decision)).is_ok()
+        };
         assert!(allowed(&unknown, Decision::Approve));
         assert!(allowed(&unknown, Decision::Replan));
         assert!(allowed(&known, Decision::Replan));
         assert!(!allowed(&known, Decision::Accept));
-        let refusal = require_lane(&lanes, &known, 7).unwrap_err();
+        let accept = OmpAction::Decide(Decision::Accept);
+        let refusal = require_lane(&lanes, &known, 7, accept).unwrap_err();
         assert!(refusal.starts_with("The fast lane is off for task #7 and its project \"app\"."));
-        let refusal = require_lane(&lanes, &unknown, 7).unwrap_err();
+        let refusal = require_lane(&lanes, &unknown, 7, accept).unwrap_err();
         assert!(refusal.contains("task #7 and its project \"unknown\""));
         lanes.change(|lanes| lanes.set_project(&known.id, 1, true));
         assert!(allowed(&known, Decision::Accept));
@@ -1834,7 +1822,17 @@ mod tests {
             lanes.set_task(&known.id, 7, true);
         });
         assert!(allowed(&unknown, Decision::Accept));
-        assert!(require_lane(&lanes, &unknown, 7).is_ok());
+        assert!(require_lane(&lanes, &unknown, 7, accept).is_ok());
+    }
+
+    #[test]
+    fn settling_a_suggestion_needs_the_fast_lane() {
+        let room = room(5, "r", vec![task(7, Stage::Ready, None)]);
+        let lanes = FastLane::default();
+        let refusal = require_lane(&lanes, &room, 7, OmpAction::Settle).unwrap_err();
+        assert!(refusal.starts_with("The fast lane is off for task #7 and its project \"app\"."));
+        lanes.change(|lanes| lanes.set_task(&room.id, 7, true));
+        assert_eq!(require_lane(&lanes, &room, 7, OmpAction::Settle), Ok(()));
     }
 
     #[test]

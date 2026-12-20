@@ -239,7 +239,7 @@ fn task_row<'a>(app: &'a App, state: &'a RoomState, task: &'a RoomTask) -> Eleme
         task,
         app.client.member(),
         session_hint(app, state, task),
-        app.settings.lanes.task(&state.id, n)
+        app.fast_lane.task(&state.id, n)
     )]
     .spacing(SP_3)
     .align_y(Alignment::Center);
