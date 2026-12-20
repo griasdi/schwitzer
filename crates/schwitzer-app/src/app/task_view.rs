@@ -4,7 +4,7 @@ use std::fmt;
 
 use iced::widget::{Row, Space, column, container, row, text, text_editor};
 use iced::{Alignment, Element, Length, Padding};
-use schwitzer_proto::{Decision, Part, Priority, RoomState, Stage, Task};
+use schwitzer_proto::{ApiError, Decision, Part, Priority, RoomState, Stage, Task, Work};
 
 use super::chrome::ProjectChoice;
 use super::icons::{Icon, icon};
@@ -447,7 +447,8 @@ fn actions<'a>(app: &'a App, state: &'a RoomState, task: &'a Task) -> Option<Ele
         );
     }
     let mut any = false;
-    let pickable = logic::pickable(task);
+    let build = task.check_claim(Work::Build, &task.open_waits(&state.tasks));
+    let pickable = matches!(build, Ok(()) | Err(ApiError::Waiting(_)));
     if task.stage == Stage::Idea {
         any = true;
         let voted = task.votes.contains(&app.client.member());
@@ -483,8 +484,7 @@ fn actions<'a>(app: &'a App, state: &'a RoomState, task: &'a Task) -> Option<Ele
             Icon::Pick,
             Tone::OnPrimary,
             "Pick and copy prompt",
-            (app.picking.is_none() && task.open_waits(&state.tasks).is_empty())
-                .then_some(Message::Pick(task.number)),
+            (app.picking.is_none() && build.is_ok()).then_some(Message::Pick(task.number)),
             theme::button_primary,
         ));
     }

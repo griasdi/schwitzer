@@ -850,6 +850,29 @@ fn require_open(task: &Task) -> R<()> {
     Ok(())
 }
 
+/// The tasks `number` waits for that are not `Done`, ascending. A missing one counts as not
+/// done, as in `Task::open_waits`.
+fn open_waits(conn: &Connection, room: &RoomId, number: u64) -> R<Vec<u64>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT w.after FROM waits w
+             LEFT JOIN tasks p ON p.room = w.room AND p.number = w.after
+         WHERE w.room = ?1 AND w.number = ?2 AND (p.stage IS NULL OR p.stage != ?3)
+         ORDER BY w.after",
+    )?;
+    let open = stmt
+        .query_map(
+            params![
+                room.as_bytes().as_slice(),
+                int(number),
+                stage_to_int(Stage::Done)
+            ],
+            |r| r.get::<_, i64>(0),
+        )?
+        .map(|n| n.map(uns))
+        .collect::<Result<Vec<u64>, _>>()?;
+    Ok(open)
+}
+
 /// `WrongStage` unless the task is in `stage`.
 fn require_stage(task: &Task, stage: Stage) -> R<()> {
     if task.stage != stage {
@@ -1247,14 +1270,11 @@ pub fn decide(
     now: u64,
 ) -> R<Task> {
     let task = require_task(conn, room, number)?;
-    let stage = task.next_stage(decision)?;
-    if matches!(
-        decision,
-        Decision::Reject | Decision::MarkPlanned | Decision::MarkDone
-    ) {
+    let t = task.transition(decision)?;
+    if t.clears_claim {
         clear_claim(conn, room, number)?;
     }
-    set_stage(conn, room, number, stage, now)?;
+    set_stage(conn, room, number, t.stage, now)?;
     require_task(conn, room, number)
 }
 
@@ -1273,60 +1293,44 @@ pub fn claim(
     agent: &str,
     now: u64,
 ) -> R<Option<Task>> {
-    let target = match work {
-        Work::Plan => Stage::Accepted,
-        Work::Build => Stage::Ready,
-    };
     let number = match number {
         Some(n) => {
             let task = require_task(conn, room, n)?;
-            require_stage(&task, target)?;
-            if task.claim.is_some() {
-                return Err(ApiError::Claimed.into());
-            }
-            if work == Work::Build {
-                let open: Option<i64> = conn.query_row(
-                    "SELECT MIN(w.after) FROM waits w
-                         JOIN tasks p ON p.room = w.room AND p.number = w.after
-                     WHERE w.room = ?1 AND w.number = ?2 AND p.stage != ?3",
-                    params![
-                        room.as_bytes().as_slice(),
-                        int(n),
-                        stage_to_int(Stage::Done)
-                    ],
-                    |r| r.get(0),
-                )?;
-                if let Some(open) = open {
-                    return Err(ApiError::Waiting(uns(open)).into());
-                }
-            }
+            task.check_claim(work, &open_waits(conn, room, n)?)?;
             n
         }
         None => {
             if let Some(project) = project {
                 require_project(conn, room, project)?;
             }
-            let next: Option<i64> = conn
-                .query_row(
-                    "SELECT number FROM tasks t
+            // Stage and claim narrow the scan; `Task::check_claim` decides.
+            let candidates = conn
+                .prepare(
+                    "SELECT number FROM tasks
                      WHERE room = ?1 AND stage = ?2 AND claim_member IS NULL
                          AND (?3 IS NULL OR project = ?3)
-                         AND (?4 = 0 OR NOT EXISTS (SELECT 1 FROM waits w
-                             JOIN tasks p ON p.room = w.room AND p.number = w.after
-                             WHERE w.room = t.room AND w.number = t.number AND p.stage != ?5))
-                     ORDER BY priority, number LIMIT 1",
+                     ORDER BY priority, number",
+                )?
+                .query_map(
                     params![
                         room.as_bytes().as_slice(),
-                        stage_to_int(target),
-                        project.map(int),
-                        work == Work::Build,
-                        stage_to_int(Stage::Done)
+                        stage_to_int(work.stage()),
+                        project.map(int)
                     ],
-                    |r| r.get(0),
-                )
-                .optional()?;
+                    |r| r.get::<_, i64>(0),
+                )?
+                .map(|n| n.map(uns))
+                .collect::<Result<Vec<u64>, _>>()?;
+            let mut next = None;
+            for n in candidates {
+                let task = require_task(conn, room, n)?;
+                if task.check_claim(work, &open_waits(conn, room, n)?).is_ok() {
+                    next = Some(n);
+                    break;
+                }
+            }
             match next {
-                Some(n) => uns(n),
+                Some(n) => n,
                 None => return Ok(None),
             }
         }
@@ -1359,19 +1363,7 @@ pub fn submit_plan(
     now: u64,
 ) -> R<Task> {
     let task = require_task(conn, room, number)?;
-    match task.stage {
-        Stage::Planned => {}
-        Stage::Accepted => {
-            let mine = task
-                .claim
-                .as_ref()
-                .is_some_and(|c| c.work == Work::Plan && c.member == *member);
-            if !mine {
-                return Err(ApiError::NotYourClaim.into());
-            }
-        }
-        stage => return Err(ApiError::WrongStage(stage).into()),
-    }
+    task.check_submit_plan(member)?;
     // The planner's agent; a refinement of a `Planned` task has no claim.
     let agent = task
         .claim
@@ -1413,15 +1405,11 @@ pub fn finish(
     now: u64,
 ) -> R<Task> {
     let task = require_task(conn, room, number)?;
-    require_stage(&task, Stage::Ready)?;
-    let claim = task
-        .claim
-        .filter(|c| c.work == Work::Build && c.member == *member)
-        .ok_or(ApiError::NotYourClaim)?;
+    let agent = task.check_finish(member)?.agent.clone();
     clear_claim(conn, room, number)?;
     set_stage(conn, room, number, Stage::Done, now)?;
     if !note.is_empty() {
-        append_note(conn, room, number, member, Some(&claim.agent), note, now)?;
+        append_note(conn, room, number, member, Some(&agent), note, now)?;
     }
     require_task(conn, room, number)
 }
@@ -1436,9 +1424,7 @@ pub fn unclaim(
     now: u64,
 ) -> R<Task> {
     let task = require_task(conn, room, number)?;
-    let claim = task
-        .claim
-        .ok_or_else(|| ApiError::Invalid("not claimed".into()))?;
+    let claim = task.check_unclaim()?.clone();
     clear_claim(conn, room, number)?;
     touch(conn, room, number, now)?;
     if !note.is_empty() {
@@ -1917,59 +1903,6 @@ mod tests {
             n
         };
         assert_eq!(decide_from(with_plan, MarkPlanned), Ok(Planned));
-    }
-
-    #[test]
-    fn decide_illegal_transitions_are_wrong_stage() {
-        use Decision::*;
-        use Stage::*;
-        let illegal = [
-            (Idea, Accept),
-            (Idea, Approve),
-            (Idea, Replan),
-            (Idea, Reopen),
-            (Proposed, Approve),
-            (Proposed, Replan),
-            (Proposed, Reopen),
-            (Accepted, Accept),
-            (Accepted, Approve),
-            (Accepted, Replan),
-            (Accepted, Reopen),
-            (Planned, Accept),
-            (Planned, Reopen),
-            (Ready, Accept),
-            (Ready, Reject),
-            (Ready, Approve),
-            (Ready, Reopen),
-            (Idea, MarkPlanned),
-            (Proposed, MarkPlanned),
-            (Planned, MarkPlanned),
-            (Ready, MarkPlanned),
-            (Idea, MarkDone),
-            (Proposed, MarkDone),
-            (Accepted, MarkDone),
-            (Planned, MarkDone),
-        ];
-        for (from, decision) in illegal {
-            assert_eq!(
-                decide_from(at(from), decision),
-                Err(ApiError::WrongStage(from)),
-                "{decision:?} from {from:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn replan_of_a_claimed_ready_task_is_wrong_stage() {
-        let claimed = |c: &Connection, r: &RoomId, m: &MemberId| {
-            let n = task_in(c, r, m, Stage::Ready);
-            claim(c, r, m, Work::Build, None, Some(n), "a", NOW).unwrap();
-            n
-        };
-        assert_eq!(
-            decide_from(claimed, Decision::Replan),
-            Err(ApiError::WrongStage(Stage::Ready))
-        );
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use schwitzer_proto::{
-    ClaimToken, Member, MemberId, Part, Response, RoomId, RoomState, ServerAddr, SessionInfo,
-    Stage, Suggestion, Task, Work, caps,
+    ClaimToken, Decision, Member, MemberId, Part, Response, RoomId, RoomState, ServerAddr,
+    SessionInfo, Stage, Suggestion, Task, Work, caps,
 };
 use schwitzer_release::Channel;
 use serde::{Deserialize, Serialize};
@@ -80,17 +80,6 @@ impl Group {
     }
 }
 
-/// Whether the task has an approved plan nobody builds yet: picking it claims the build for
-/// the picker.
-pub fn pickable(task: &Task) -> bool {
-    task.stage == Stage::Ready && task.claim.is_none()
-}
-
-/// Whether the task has a finished plan that waits for a human's approval.
-pub fn approvable(task: &Task) -> bool {
-    task.stage == Stage::Planned && task.has_plan()
-}
-
 /// How long after an approval the list waits for the omp session that wrote the plan to
 /// claim the build before it offers Pick.
 pub const HANDOFF_MS: u64 = 6_000;
@@ -100,7 +89,7 @@ pub const HANDOFF_MS: u64 = 6_000;
 pub fn approved_between(old: &RoomState, new: &RoomState) -> Vec<u64> {
     new.tasks
         .iter()
-        .filter(|t| pickable(t))
+        .filter(|t| t.awaits(Work::Build))
         .filter(|t| {
             old.tasks
                 .iter()
@@ -117,7 +106,7 @@ pub fn waiting_decisions(state: &RoomState, projects: &[u64]) -> usize {
         .tasks
         .iter()
         .filter(|t| projects.contains(&t.project))
-        .filter(|t| t.stage == Stage::Proposed || approvable(t))
+        .filter(|t| t.allows(Decision::Accept) || t.allows(Decision::Approve))
         .count()
 }
 
@@ -146,7 +135,7 @@ pub fn hand_ins<'a>(
 /// Whether `task`, seen approved at `approved_ms` (local time), still waits for its build
 /// claim within [`HANDOFF_MS`]: the app shows Approve busy instead of Pick meanwhile.
 pub fn handing_off(task: &Task, approved_ms: Option<u64>, now_ms: u64) -> bool {
-    pickable(task) && approved_ms.is_some_and(|at| now_ms.saturating_sub(at) < HANDOFF_MS)
+    task.awaits(Work::Build) && approved_ms.is_some_and(|at| now_ms.saturating_sub(at) < HANDOFF_MS)
 }
 
 /// How long a claim may go without an omp session that carries it before its slab says so:
@@ -563,14 +552,19 @@ pub fn omp_start(
             .max_by_key(|(_, active_ms)| *active_ms)
             .map(|(id, _)| OmpStart::Resume(id));
     }
-    match task.stage {
-        Stage::Idea => Some(OmpStart::WriteUp(task.number)),
-        Stage::Accepted => Some(OmpStart::Plan(task.number)),
-        Stage::Ready if task.open_waits(&state.tasks).is_empty() => {
-            Some(OmpStart::Build(task.number))
-        }
-        _ => None,
+    if task.stage == Stage::Idea {
+        return Some(OmpStart::WriteUp(task.number));
     }
+    if task.check_claim(Work::Plan, &[]).is_ok() {
+        return Some(OmpStart::Plan(task.number));
+    }
+    if task
+        .check_claim(Work::Build, &task.open_waits(&state.tasks))
+        .is_ok()
+    {
+        return Some(OmpStart::Build(task.number));
+    }
+    None
 }
 
 /// The shell command that starts `start`: `omp --cwd <repo> '<slash command>'`, or
@@ -1531,13 +1525,13 @@ mod tests {
         assert_eq!(Group::of(&planned), Group::Planning);
         planned.plan = "Do it".to_owned();
         assert_eq!(Group::of(&planned), Group::Pickable);
-        assert!(!pickable(&planned));
-        assert!(approvable(&planned));
+        assert!(!planned.awaits(Work::Build));
+        assert!(planned.allows(Decision::Approve));
         assert_eq!(Group::of(&task(1, Stage::Ready, None)), Group::Pickable);
-        assert!(pickable(&task(1, Stage::Ready, None)));
+        assert!(task(1, Stage::Ready, None).awaits(Work::Build));
         let building = task(1, Stage::Ready, Some(claim(Work::Build, token)));
         assert_eq!(Group::of(&building), Group::InProgress);
-        assert!(!pickable(&building));
+        assert!(!building.awaits(Work::Build));
         assert_eq!(Group::of(&task(1, Stage::Done, None)), Group::Closed);
         assert_eq!(Group::of(&task(1, Stage::Rejected, None)), Group::Closed);
     }

@@ -144,7 +144,10 @@ impl App {
         let Some(task) = state.task(number) else {
             return Task::none();
         };
-        if !logic::pickable(task) || !task.open_waits(&state.tasks).is_empty() {
+        if task
+            .check_claim(Work::Build, &task.open_waits(&state.tasks))
+            .is_err()
+        {
             return Task::none();
         }
         let (room, name) = (state.id, state.name.clone());

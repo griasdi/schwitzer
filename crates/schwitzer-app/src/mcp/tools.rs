@@ -621,7 +621,7 @@ fn decision_rows(room: &RoomRef, lanes: &FastLane, task: Option<u64>) -> Vec<Val
             Some(n) => t.number == n,
             None => {
                 t.stage == Stage::Proposed
-                    || logic::approvable(t)
+                    || t.allows(Decision::Approve)
                     || (t.is_open() && !t.suggestions.is_empty())
             }
         })
@@ -671,6 +671,7 @@ fn claim_json(claim: &Claim, members: &[Member]) -> Value {
 
 /// A task as one row of `list_tasks`; `waits_for` lists only what `tasks` has not done yet.
 fn task_row(task: &Task, members: &[Member], projects: &[Project], tasks: &[Task]) -> Value {
+    let open = task.open_waits(tasks);
     json!({
         "number": task.number,
         "title": task.title,
@@ -679,8 +680,44 @@ fn task_row(task: &Task, members: &[Member], projects: &[Project], tasks: &[Task
         "priority": priority_name(task.priority),
         "votes": task.votes.len(),
         "claim": task.claim.as_ref().map(|c| claim_json(c, members)),
-        "waits_for": task.open_waits(tasks),
+        "not_claimable": {
+            "plan": claim_refusal(task, Work::Plan, &open),
+            "build": claim_refusal(task, Work::Build, &open),
+        },
+        "waits_for": open,
     })
+}
+
+/// Why a claim of `task` for `work` would be refused now, given its `open` waits; `None` when
+/// it would succeed.
+fn claim_refusal(task: &Task, work: Work, open: &[u64]) -> Option<String> {
+    let n = task.number;
+    match task.check_claim(work, open) {
+        Ok(()) => None,
+        Err(ApiError::WrongStage(_)) => {
+            let stage = json!(stage_of(task))
+                .as_str()
+                .unwrap_or_default()
+                .replace('_', " ");
+            Some(match work {
+                Work::Plan => {
+                    format!("Task #{n} is {stage}; only an accepted task waits for a plan.")
+                }
+                Work::Build => {
+                    format!("Task #{n} is {stage}; only an approved (ready) task can be built.")
+                }
+            })
+        }
+        Err(ApiError::Claimed) => Some(format!("Task #{n} is claimed already.")),
+        Err(ApiError::Waiting(_)) => {
+            let list: Vec<String> = open.iter().map(|w| format!("#{w}")).collect();
+            Some(format!(
+                "Task #{n} waits for {}, not done yet.",
+                list.join(", ")
+            ))
+        }
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// A task with body, plan, notes and open annotations: its `list_tasks` row and more.
@@ -1032,7 +1069,7 @@ impl Tools {
     }
 
     #[tool(
-        description = "List the tasks of a room, or of one of its projects: number, title, project, stage, priority, votes (how many members upvoted it as an idea; ideas with more votes are wanted more), who claims it and the tasks it still waits for (`waits_for`: not done yet, so it cannot be built before). Stages: idea (a rough sketch, not proposed yet), proposed, accepted, planned, ready (approved, nobody builds it yet), in_progress, done, rejected."
+        description = "List the tasks of a room, or of one of its projects: number, title, project, stage, priority, votes (how many members upvoted it as an idea; ideas with more votes are wanted more), who claims it and the tasks it still waits for (`waits_for`: not done yet, so it cannot be built before). `not_claimable`: per work (plan, build), why a claim would be refused now, or null when it would succeed. Stages: idea (a rough sketch, not proposed yet), proposed, accepted, planned, ready (approved, nobody builds it yet), in_progress, done, rejected."
     )]
     async fn list_tasks(&self, Parameters(args): Parameters<ListTasksArgs>) -> CallToolResult {
         Self::bounded(async {
@@ -1676,6 +1713,21 @@ mod tests {
         assert_eq!(full["author"], "alice");
         assert_eq!(full["notes"][0]["author"], "bob");
         assert!(!full.to_string().contains("abab"));
+        let mut waiting = task(4, Stage::Ready, None);
+        waiting.waits_for = vec![1];
+        let tasks = [building.clone(), waiting.clone()];
+        assert_eq!(
+            task_row(&waiting, &members, &projects, &tasks)["not_claimable"],
+            json!({
+                "plan": "Task #4 is ready; only an accepted task waits for a plan.",
+                "build": "Task #4 waits for #1, not done yet.",
+            })
+        );
+        let accepted = task(5, Stage::Accepted, None);
+        assert_eq!(
+            task_row(&accepted, &members, &projects, &[])["not_claimable"]["plan"],
+            Value::Null
+        );
     }
 
     #[test]

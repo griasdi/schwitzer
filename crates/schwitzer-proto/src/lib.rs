@@ -4,6 +4,7 @@ pub mod addr;
 pub mod events;
 pub mod frame;
 pub mod ids;
+mod lifecycle;
 pub mod model;
 pub mod rpc;
 
@@ -15,6 +16,7 @@ pub use addr::{AddrParseError, RoomKey, ServerAddr};
 pub use events::{Event, Subscribe};
 pub use frame::{FrameError, HEADER_LEN, encode_frame, read_frame};
 pub use ids::{ClaimToken, DebugId, IdParseError, MemberId, RoomId, RoomToken};
+pub use lifecycle::Transition;
 pub use model::{
     Annotation, Claim, DebugInstruction, DebugSession, Decision, Member, Note, Part, Priority,
     Project, Revision, RoomState, SessionInfo, Stage, Suggestion, Task, Work, valid_stream_name,

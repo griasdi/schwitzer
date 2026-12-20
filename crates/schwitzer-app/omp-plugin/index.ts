@@ -61,6 +61,8 @@ interface TaskRow {
   claim: unknown;
   /** Tasks it waits for that are not done yet. */
   waits_for: number[];
+  /** Per work, why a claim would be refused now; null when it would succeed. */
+  not_claimable: Record<Work, string | null>;
 }
 interface RoomRow {
   room: string;
@@ -285,6 +287,7 @@ interface BrainstormKey {
 const BRAINSTORM_CHOICES = ["Brainstorm first", "Draft the proposal right away"];
 /** The repo this plugin lives in: <repo>/.omp/plugins/node_modules/schwitzer. */
 const OWN_ROOT = resolve(import.meta.dir, "../../../..");
+/** The stage a claim for each work takes from; only a prefilter of the `list_tasks` query. */
 const STAGE: Record<Work, string> = { plan: "accepted", build: "ready" };
 /** The start of the line that links a session to a claim; the app's session scanner reads it. */
 const MARKER = "schwitzer-claim: ";
@@ -359,7 +362,7 @@ const TOOLS: ToolSpec[] = [
     name: "list_tasks",
     label: "Schwitzer tasks",
     description:
-      "List the tasks of a room, or of one of its projects: number, title, project, stage, priority, votes (how many members upvoted it as an idea; ideas with more votes are wanted more), who claims it and the tasks it still waits for (`waits_for`: not done yet, so it cannot be built before). Stages: idea (a rough sketch, not proposed yet), proposed, accepted, planned, ready (approved, nobody builds it yet), in_progress, done, rejected.",
+      "List the tasks of a room, or of one of its projects: number, title, project, stage, priority, votes (how many members upvoted it as an idea; ideas with more votes are wanted more), who claims it and the tasks it still waits for (`waits_for`: not done yet, so it cannot be built before). `not_claimable`: per work (plan, build), why a claim would be refused now, or null when it would succeed. Stages: idea (a rough sketch, not proposed yet), proposed, accepted, planned, ready (approved, nobody builds it yet), in_progress, done, rejected.",
     approval: "read",
     parameters: (z) =>
       z.object({
@@ -936,16 +939,16 @@ async function commitTrailerCheck(event: ToolCallEvent, ctx: Ctx): Promise<{ blo
   }
 }
 
-/** Unclaimed tasks of the configured projects in `stage` (accepted for plan, ready for build, idea
- *  to write up), high priority first, then by number. A ready task that still waits for another
- *  is left out: the server refuses its build. A configured project the app no longer has joined
- *  is skipped. */
-async function unclaimed(config: Config, stage: string): Promise<Candidate[]> {
+/** The tasks of the configured projects a claim for `want` would take now, or the ideas to write
+ *  up, high priority first, then by number. The stage only narrows the query; the app's
+ *  `not_claimable` decides. A configured project the app no longer has joined is skipped. */
+async function unclaimed(config: Config, want: Work | "idea"): Promise<Candidate[]> {
   const found: Candidate[] = [];
+  const stage = want === "idea" ? "idea" : STAGE[want];
   for (const { room, roomName, projectName } of await joinedProjects(config)) {
     const tasks = await toolJson<TaskRow[]>(config, "list_tasks", { room, project: projectName, stage });
     for (const task of tasks) {
-      if (task.claim !== null || (stage === STAGE.build && task.waits_for.length > 0)) continue;
+      if (want !== "idea" && task.not_claimable[want] !== null) continue;
       found.push({ room, roomName, projectName, task });
     }
   }
@@ -983,17 +986,9 @@ async function tasksNumbered(config: Config, number: number): Promise<Candidate[
   return found;
 }
 
-/** Why `task` cannot be claimed for `work`; undefined when it can. Mirrors `unclaimed`'s filter. */
+/** Why `task` cannot be claimed for `work`, as the app words it; undefined when it can. */
 function notClaimable(task: TaskRow, work: Work): string | undefined {
-  const stage = task.stage.replace("_", " ");
-  if (task.stage !== STAGE[work])
-    return work === "plan"
-      ? `Task #${task.number} is ${stage}; only an accepted task waits for a plan.`
-      : `Task #${task.number} is ${stage}; only an approved (ready) task can be built.`;
-  if (task.claim !== null) return `Task #${task.number} is claimed already.`;
-  if (work === "build" && task.waits_for.length > 0)
-    return `Task #${task.number} waits for ${task.waits_for.map((n) => `#${n}`).join(", ")}, not done yet.`;
-  return undefined;
+  return task.not_claimable[work] ?? undefined;
 }
 
 /** The only candidate, or the one the user picks among tasks of the same number in several rooms. */
@@ -1054,7 +1049,7 @@ async function claimTask(pi: Pi, ctx: Ctx, config: Config, work: Work, numbers: 
     if (numbered) await claimPicked(pi, ctx, config, numbered, work, now);
     return;
   }
-  const open = await unclaimed(config, STAGE[work]);
+  const open = await unclaimed(config, work);
   if (open.length === 0) {
     ctx.ui.notify(work === "plan" ? "No Schwitzer task waits for a plan." : "No approved Schwitzer task waits to be built.", "info");
     return;
@@ -1227,7 +1222,7 @@ async function offerNext(pi: Pi, ctx: Ctx): Promise<void> {
   try {
     const config = await loadConfig();
     if (config.projects.length === 0) return;
-    const [next] = await unclaimed(config, STAGE.build);
+    const [next] = await unclaimed(config, "build");
     if (!next) return;
     const from = config.projects.length > 1 ? ` from project "${next.projectName}"` : "";
     const options = [...NEXT_CHOICES];

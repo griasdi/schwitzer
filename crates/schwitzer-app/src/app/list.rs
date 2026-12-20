@@ -5,7 +5,9 @@ use iced::widget::operation::{self, AbsoluteOffset};
 use iced::widget::selector::{self, Target};
 use iced::widget::{Space, column, container, responsive, row, scrollable, text};
 use iced::{Alignment, Element, Length, Padding, Task};
-use schwitzer_proto::{Decision, MemberId, Project, RoomState, Stage, Task as RoomTask};
+use schwitzer_proto::{
+    ApiError, Decision, MemberId, Project, RoomState, Stage, Task as RoomTask, Work,
+};
 
 use super::icons::{Icon, icon};
 use super::logic::{self, Group, MissingSession};
@@ -260,7 +262,7 @@ fn next_step<'a>(
     task: &'a RoomTask,
 ) -> Option<Element<'a, Message>> {
     let n = task.number;
-    if logic::approvable(task) {
+    if task.allows(Decision::Approve) {
         return Some(with_tip(
             icon_text_button(
                 format!("approve-{n}"),
@@ -286,9 +288,9 @@ fn next_step<'a>(
             "Approved; the omp session that wrote the plan starts the build",
         ));
     }
-    if logic::pickable(task) {
-        let open = task.open_waits(&state.tasks);
-        if !open.is_empty() {
+    let open = task.open_waits(&state.tasks);
+    match task.check_claim(Work::Build, &open) {
+        Err(ApiError::Waiting(_)) => {
             return Some(with_tip(
                 icon_text_button(
                     format!("pick-{n}"),
@@ -301,18 +303,21 @@ fn next_step<'a>(
                 format!("Not pickable yet: it {}", logic::waits_label(&open)),
             ));
         }
-        let busy = app.picking == Some(n);
-        return Some(with_tip(
-            icon_text_button(
-                format!("pick-{n}"),
-                Icon::Pick,
-                if busy { Tone::Muted } else { Tone::OnPrimary },
-                "Pick",
-                (!busy && app.picking.is_none()).then_some(Message::Pick(n)),
-                theme::button_primary,
-            ),
-            "Claim it and copy a prompt for your agent",
-        ));
+        Ok(()) => {
+            let busy = app.picking == Some(n);
+            return Some(with_tip(
+                icon_text_button(
+                    format!("pick-{n}"),
+                    Icon::Pick,
+                    if busy { Tone::Muted } else { Tone::OnPrimary },
+                    "Pick",
+                    (!busy && app.picking.is_none()).then_some(Message::Pick(n)),
+                    theme::button_primary,
+                ),
+                "Claim it and copy a prompt for your agent",
+            ));
+        }
+        Err(_) => {}
     }
     if task.stage == Stage::Proposed {
         return Some(icon_text_button(
