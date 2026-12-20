@@ -1,5 +1,5 @@
 {
-  "lock": "ad484a551858ca1fea573f5ff2af91e847ada4f0742b8df90d99aae79929ec10",
+  "lock": "e508aea384293311202ea4911cc32c615c54ea3dc7b5593b6ad017435f1f272a",
   "licenses": [
     {
       "id": "Apache-2.0",
@@ -837,8 +837,8 @@
         },
         {
           "name": "serde_json",
-          "version": "1.0.154",
-          "source": "https://crates.io/crates/serde_json/1.0.154"
+          "version": "1.0.157",
+          "source": "https://crates.io/crates/serde_json/1.0.157"
         },
         {
           "name": "serde_repr",
