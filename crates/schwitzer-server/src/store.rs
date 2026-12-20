@@ -188,6 +188,12 @@ impl Store {
         })
     }
 
+    /// A store in memory, for tests.
+    #[cfg(test)]
+    pub(crate) fn in_memory() -> Store {
+        Self::init(Connection::open_in_memory().unwrap()).unwrap()
+    }
+
     /// Runs `f` with the connection on a blocking thread.
     pub async fn run<T, F>(&self, f: F) -> Result<T, ApiError>
     where

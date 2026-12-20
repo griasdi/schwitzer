@@ -22,12 +22,14 @@ mod debug;
 mod events;
 mod hub;
 mod limit;
+mod outbox;
 mod release;
 mod rpc;
 mod store;
 mod update;
 
 use hub::{Hub, Sessions};
+use outbox::{Audience, Outbox};
 use store::{R, Store};
 
 pub use update::AutoUpdate;
@@ -104,6 +106,19 @@ pub(crate) fn require_task_fits(task: &Task) -> Result<(), ApiError> {
 pub(crate) type State = Arc<Shared>;
 
 impl Shared {
+    /// A server's shared state on `store`: nobody online, no release, full budgets.
+    pub(crate) fn new(store: Store) -> Self {
+        Shared {
+            store,
+            hub: Hub::default(),
+            sessions: Sessions::default(),
+            release: Mutex::new(None),
+            limits: limit::Limits::default(),
+            debug: debug::DebugRuns::default(),
+            log_budget: limit::ByteBudget::default(),
+        }
+    }
+
     /// The full state of a room: its stored members and tasks, with presence
     /// from the hub and the sessions held in memory.
     pub fn room_state(&self, conn: &Connection, room: &RoomId) -> R<RoomState> {
@@ -124,18 +139,17 @@ impl Shared {
         ))?)
     }
 
-    /// Tells every room of `member` about their name and presence.
-    pub fn announce(&self, conn: &Connection, member: &MemberId) -> R<()> {
+    /// Queues, for every room of `member`, their name and presence.
+    pub fn announce(&self, conn: &Connection, member: &MemberId, out: &mut Outbox) -> R<()> {
         let info = Member {
             id: *member,
             name: store::person_name(conn, member)?,
             online: self.hub.is_online(member),
         };
         for room in store::rooms_of(conn, member)? {
-            let ids = store::room_member_ids(conn, &room)?;
-            self.hub.publish(
-                &ids,
-                &Event::Member {
+            out.push(
+                Audience::Room(room),
+                Event::Member {
                     room,
                     member: info.clone(),
                 },
@@ -237,15 +251,7 @@ pub async fn start(opts: Options) -> anyhow::Result<Server> {
     let rpc_replier = listener.replier(PATH_RPC)?;
     let events_replier = listener.replier(PATH_EVENTS)?;
 
-    let state: State = Arc::new(Shared {
-        store,
-        hub: Hub::default(),
-        sessions: Sessions::default(),
-        release: Mutex::new(None),
-        limits: limit::Limits::default(),
-        debug: debug::DebugRuns::default(),
-        log_budget: limit::ByteBudget::default(),
-    });
+    let state: State = Arc::new(Shared::new(store));
     let mut tasks: JoinSet<&'static str> = JoinSet::new();
     macro_rules! spawn {
         ($name:literal, $task:expr) => {{

@@ -10,6 +10,7 @@ use weida::{ErrorCode, IncomingRequest, OutgoingTransfer, Replier, TransferMeta}
 use crate::State;
 use crate::auth;
 use crate::hub::{Frame, frame_of};
+use crate::outbox::{self, Audience};
 use crate::store;
 
 /// How long one frame may take to be written before the stream is dropped.
@@ -48,11 +49,8 @@ async fn handle(state: State, mut request: IncomingRequest) {
     // Register before the backlog is read, so nothing published meanwhile is lost.
     let mut sub = state.hub.subscribe(member);
     if sub.came_online {
-        let st = state.clone();
-        let announced = state
-            .store
-            .run(move |conn| st.announce(conn, &member))
-            .await;
+        let announced =
+            outbox::commit(&state, move |st, conn, out| st.announce(conn, &member, out)).await;
         if let Err(e) = announced {
             tracing::warn!("announcing presence failed: {e}");
         }
@@ -119,29 +117,24 @@ async fn handle(state: State, mut request: IncomingRequest) {
     }
 
     if state.hub.unsubscribe(&member, sub.id) {
-        let st = state.clone();
-        let left = state
-            .store
-            .run(move |conn| {
-                st.sessions.clear_member(&member);
-                for room in store::rooms_of(conn, &member)? {
-                    let ids = store::room_member_ids(conn, &room)?;
-                    st.hub.publish(
-                        &ids,
-                        &Event::Sessions {
-                            room,
-                            member,
-                            sessions: Vec::new(),
-                        },
-                    );
-                }
-                for (room, session) in st.debug.remove_member_everywhere(&member) {
-                    let ids = store::room_member_ids(conn, &room)?;
-                    st.hub.publish(&ids, &Event::Debug { room, session });
-                }
-                st.announce(conn, &member)
-            })
-            .await;
+        let left = outbox::commit(&state, move |st, conn, out| {
+            st.sessions.clear_member(&member);
+            for room in store::rooms_of(conn, &member)? {
+                out.push(
+                    Audience::Room(room),
+                    Event::Sessions {
+                        room,
+                        member,
+                        sessions: Vec::new(),
+                    },
+                );
+            }
+            for (room, session) in st.debug.remove_member_everywhere(&member) {
+                out.push(Audience::Room(room), Event::Debug { room, session });
+            }
+            st.announce(conn, &member, out)
+        })
+        .await;
         if let Err(e) = left {
             tracing::warn!("announcing absence failed: {e}");
         }

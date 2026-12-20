@@ -1,9 +1,9 @@
 //! The `/rpc` endpoint: one request in, one reply out.
 //!
-//! Every handler that changes state runs inside one store transaction and
-//! publishes its events right after the commit, still under the store's lock:
-//! events therefore reach subscribers in commit order. Room mutations share
-//! that sequence in [`in_room`].
+//! Every handler that changes state publishes through [`outbox::commit`]: it runs inside one
+//! store transaction and the events go out right after the commit, still under the store's
+//! lock, so events reach subscribers in commit order. Room mutations share that sequence in
+//! [`in_room`].
 
 use std::time::Instant;
 
@@ -17,8 +17,8 @@ use tokio::time::timeout;
 use weida::{ErrorCode, IncomingRequest, Replier, TransferMeta};
 
 use crate::auth;
-use crate::hub::Hub;
 use crate::limit;
+use crate::outbox::{self, Audience, Outbox};
 use crate::store::{self, R};
 use crate::{Shared, State};
 
@@ -520,39 +520,24 @@ fn fit_history(mut versions: Vec<Revision>) -> Vec<Revision> {
     versions
 }
 
-/// Runs `change` in one store transaction as a member of `room`, commits, then
-/// calls `publish` with the room's member ids and what `change` returned.
-///
-/// This is the one place that keeps the module's ordering invariant: `publish`
-/// runs right after the commit, inside the store's lock (the closure of
-/// `Store::run`), so events reach subscribers in commit order. `change` runs
-/// before the member ids are read; a refusal from it rolls the transaction back
-/// and publishes nothing.
-async fn in_room<T, C, P>(
+/// Runs `change` in one store transaction as a member of `room`, through [`outbox::commit`]:
+/// the events `change` pushes are published right after the commit. A refusal from it rolls
+/// the transaction back and publishes nothing.
+async fn in_room<T, C>(
     state: &State,
     caller: MemberId,
     room: RoomId,
     change: C,
-    publish: P,
 ) -> Result<T, ApiError>
 where
     T: Send + 'static,
-    C: FnOnce(&Shared, &Connection, u64) -> R<T> + Send + 'static,
-    P: FnOnce(&Hub, &[MemberId], &T) + Send + 'static,
+    C: FnOnce(&Shared, &Connection, u64, &mut Outbox) -> R<T> + Send + 'static,
 {
-    let st = state.clone();
-    state
-        .store
-        .run(move |conn| {
-            let tx = conn.transaction()?;
-            store::require_member(&tx, &room, &caller)?;
-            let out = change(&st, &tx, now_ms())?;
-            let members = store::room_member_ids(&tx, &room)?;
-            tx.commit()?;
-            publish(&st.hub, &members, &out);
-            Ok(out)
-        })
-        .await
+    outbox::commit(state, move |st, conn, out| {
+        store::require_member(conn, &room, &caller)?;
+        change(st, conn, now_ms(), out)
+    })
+    .await
 }
 
 /// Refuses a `task` above its size cap, or a `room` that `task` makes too big.
@@ -561,34 +546,24 @@ fn require_fits(st: &Shared, conn: &Connection, room: &RoomId, task: &Task) -> R
     st.require_room_fits(conn, room)
 }
 
-/// Tells the room's members about `task`.
-fn publish_task(hub: &Hub, members: &[MemberId], room: RoomId, task: &Task) {
-    hub.publish(
-        members,
-        &Event::Task {
-            room,
-            task: task.clone(),
-        },
-    );
-}
-
 /// Runs a task mutation as a member of `room`, publishes the resulting task to
 /// the room's members and replies with it.
 async fn mutate<F>(state: &State, caller: MemberId, room: RoomId, f: F) -> Reply
 where
     F: FnOnce(&Connection, u64) -> R<Task> + Send + 'static,
 {
-    let task = in_room(
-        state,
-        caller,
-        room,
-        move |st, conn, now| {
-            let task = f(conn, now)?;
-            require_fits(st, conn, &room, &task)?;
-            Ok(task)
-        },
-        move |hub, members, task| publish_task(hub, members, room, task),
-    )
+    let task = in_room(state, caller, room, move |st, conn, now, out| {
+        let task = f(conn, now)?;
+        require_fits(st, conn, &room, &task)?;
+        out.push(
+            Audience::Room(room),
+            Event::Task {
+                room,
+                task: task.clone(),
+            },
+        );
+        Ok(task)
+    })
     .await?;
     Ok(Response::Task(task))
 }
@@ -599,23 +574,20 @@ async fn mutate_claim<F>(state: &State, caller: MemberId, room: RoomId, f: F) ->
 where
     F: FnOnce(&Connection, u64) -> R<Option<Task>> + Send + 'static,
 {
-    let claimed = in_room(
-        state,
-        caller,
-        room,
-        move |st, conn, now| {
-            let task = f(conn, now)?;
-            if let Some(task) = &task {
-                require_fits(st, conn, &room, task)?;
-            }
-            Ok(task)
-        },
-        move |hub, members, task| {
-            if let Some(task) = task {
-                publish_task(hub, members, room, task);
-            }
-        },
-    )
+    let claimed = in_room(state, caller, room, move |st, conn, now, out| {
+        let task = f(conn, now)?;
+        if let Some(task) = &task {
+            require_fits(st, conn, &room, task)?;
+            out.push(
+                Audience::Room(room),
+                Event::Task {
+                    room,
+                    task: task.clone(),
+                },
+            );
+        }
+        Ok(task)
+    })
     .await?;
     Ok(Response::Claimed(claimed))
 }
@@ -626,38 +598,32 @@ async fn mutate_project<F>(state: &State, caller: MemberId, room: RoomId, f: F) 
 where
     F: FnOnce(&Connection, u64) -> R<Project> + Send + 'static,
 {
-    let project = in_room(
-        state,
-        caller,
-        room,
-        move |st, conn, now| {
-            let project = f(conn, now)?;
-            st.require_room_fits(conn, &room)?;
-            Ok(project)
-        },
-        move |hub, members, project| {
-            hub.publish(
-                members,
-                &Event::Project {
-                    room,
-                    project: project.clone(),
-                },
-            );
-        },
-    )
+    let project = in_room(state, caller, room, move |st, conn, now, out| {
+        let project = f(conn, now)?;
+        st.require_room_fits(conn, &room)?;
+        out.push(
+            Audience::Room(room),
+            Event::Project {
+                room,
+                project: project.clone(),
+            },
+        );
+        Ok(project)
+    })
     .await?;
     Ok(Response::Project(project))
 }
 
 /// Deletes an empty project as a member of `room`, then tells the room's members.
 async fn delete_project(state: &State, caller: MemberId, room: RoomId, project: u64) -> Reply {
-    in_room(
-        state,
-        caller,
-        room,
-        move |_, conn, _| store::delete_project(conn, &room, project),
-        move |hub, members, ()| hub.publish(members, &Event::ProjectDeleted { room, project }),
-    )
+    in_room(state, caller, room, move |_, conn, _, out| {
+        store::delete_project(conn, &room, project)?;
+        out.push(
+            Audience::Room(room),
+            Event::ProjectDeleted { room, project },
+        );
+        Ok(())
+    })
     .await?;
     Ok(Response::Ok)
 }
@@ -670,120 +636,93 @@ async fn set_name(
     name: String,
     always: bool,
 ) -> Result<(), ApiError> {
-    let st = state.clone();
-    state
-        .store
-        .run(move |conn| {
-            let changed = store::upsert_person(conn, &caller, &name)?;
-            if changed || always {
-                st.announce(conn, &caller)?;
-            }
-            Ok(())
-        })
-        .await
+    outbox::commit(state, move |st, conn, out| {
+        let changed = store::upsert_person(conn, &caller, &name)?;
+        if changed || always {
+            st.announce(conn, &caller, out)?;
+        }
+        Ok(())
+    })
+    .await
 }
 
 async fn create_room(state: &State, caller: MemberId, name: String) -> Reply {
     let token = RoomToken::random();
     let id = RoomId::of(&token);
-    let st = state.clone();
-    state
-        .store
-        .run(move |conn| {
-            let tx = conn.transaction()?;
-            if store::membership_count(&tx, &caller)? >= MAX_ROOMS_PER_MEMBER {
-                return Err(too_many_rooms().into());
-            }
-            store::create_room(&tx, &id, &name, &caller, now_ms())?;
-            let room = st.room_state(&tx, &id)?;
-            tx.commit()?;
-            st.hub.publish(&[caller], &Event::Room(room));
-            Ok(())
-        })
-        .await?;
+    outbox::commit(state, move |st, tx, out| {
+        if store::membership_count(tx, &caller)? >= MAX_ROOMS_PER_MEMBER {
+            return Err(too_many_rooms().into());
+        }
+        store::create_room(tx, &id, &name, &caller, now_ms())?;
+        let room = st.room_state(tx, &id)?;
+        out.push(Audience::Members(vec![caller]), Event::Room(room));
+        Ok(())
+    })
+    .await?;
     Ok(Response::Room { id, token })
 }
 
 async fn join_room(state: &State, caller: MemberId, token: RoomToken) -> Reply {
     let id = RoomId::of(&token);
-    let st = state.clone();
-    state
-        .store
-        .run(move |conn| {
-            let tx = conn.transaction()?;
-            if !store::room_exists(&tx, &id)? {
-                return Err(ApiError::NoSuchRoom.into());
-            }
-            let added = store::add_member(&tx, &id, &caller, now_ms())?;
-            if !added {
-                return Ok(());
-            }
-            if store::membership_count(&tx, &caller)? > MAX_ROOMS_PER_MEMBER {
-                return Err(too_many_rooms().into());
-            }
-            let snapshot = Event::Room(st.room_state(&tx, &id)?);
-            crate::require_room_fits(&snapshot)?;
-            let others: Vec<MemberId> = store::room_member_ids(&tx, &id)?
-                .into_iter()
-                .filter(|m| *m != caller)
-                .collect();
-            let member = Member {
-                id: caller,
-                name: store::person_name(&tx, &caller)?,
-                online: st.hub.is_online(&caller),
-            };
-            tx.commit()?;
-            st.hub.publish(&[caller], &snapshot);
-            st.hub.publish(&others, &Event::Member { room: id, member });
-            Ok(())
-        })
-        .await?;
+    outbox::commit(state, move |st, tx, out| {
+        if !store::room_exists(tx, &id)? {
+            return Err(ApiError::NoSuchRoom.into());
+        }
+        let added = store::add_member(tx, &id, &caller, now_ms())?;
+        if !added {
+            return Ok(());
+        }
+        if store::membership_count(tx, &caller)? > MAX_ROOMS_PER_MEMBER {
+            return Err(too_many_rooms().into());
+        }
+        let snapshot = Event::Room(st.room_state(tx, &id)?);
+        crate::require_room_fits(&snapshot)?;
+        let others: Vec<MemberId> = store::room_member_ids(tx, &id)?
+            .into_iter()
+            .filter(|m| *m != caller)
+            .collect();
+        let member = Member {
+            id: caller,
+            name: store::person_name(tx, &caller)?,
+            online: st.hub.is_online(&caller),
+        };
+        out.push(Audience::Members(vec![caller]), snapshot);
+        out.push(
+            Audience::Members(others),
+            Event::Member { room: id, member },
+        );
+        Ok(())
+    })
+    .await?;
     Ok(Response::Room { id, token })
 }
 
 async fn leave_room(state: &State, caller: MemberId, room: RoomId) -> Reply {
-    in_room(
-        state,
-        caller,
-        room,
-        move |st, conn, _| {
-            store::remove_member(conn, &room, &caller)?;
-            st.sessions.clear(&room, &caller);
-            let member = Member {
-                id: caller,
-                name: store::person_name(conn, &caller)?,
-                online: false,
-            };
-            Ok((member, st.debug.remove_member(&room, &caller)))
-        },
-        move |hub, others, (member, debug)| {
-            hub.publish(&[caller], &Event::Left { room });
-            hub.publish(
-                others,
-                &Event::Member {
-                    room,
-                    member: member.clone(),
-                },
-            );
-            hub.publish(
-                others,
-                &Event::Sessions {
-                    room,
-                    member: caller,
-                    sessions: Vec::new(),
-                },
-            );
-            if let Some(session) = debug {
-                hub.publish(
-                    others,
-                    &Event::Debug {
-                        room,
-                        session: session.clone(),
-                    },
-                );
-            }
-        },
-    )
+    in_room(state, caller, room, move |st, conn, _, out| {
+        store::remove_member(conn, &room, &caller)?;
+        st.sessions.clear(&room, &caller);
+        let member = Member {
+            id: caller,
+            name: store::person_name(conn, &caller)?,
+            online: false,
+        };
+        let debug = st.debug.remove_member(&room, &caller);
+        out.push(Audience::Members(vec![caller]), Event::Left { room });
+        // `Room` resolves after `remove_member`: the leaver is not among the others.
+        out.push(Audience::Room(room), Event::Member { room, member });
+        out.push(
+            Audience::Room(room),
+            Event::Sessions {
+                room,
+                member: caller,
+                sessions: Vec::new(),
+            },
+        );
+        if let Some(session) = debug {
+            out.push(Audience::Room(room), Event::Debug { room, session });
+        }
+        Ok(())
+    })
     .await?;
     Ok(Response::Ok)
 }
@@ -819,39 +758,27 @@ async fn publish_sessions(
             ..s
         })
         .collect();
-    let st = state.clone();
-    state
-        .store
-        .run(move |conn| {
-            store::require_member(conn, &room, &caller)?;
-            if !sessions.is_empty() {
-                let mut snapshot = st.room_state(conn, &room)?;
-                snapshot.sessions.retain(|(m, _)| *m != caller);
-                snapshot.sessions.push((caller, sessions.clone()));
-                crate::require_room_fits(&Event::Room(snapshot))?;
-            }
-            st.sessions.set(room, caller, sessions.clone());
-            let members = store::room_member_ids(conn, &room)?;
-            st.hub.publish(
-                &members,
-                &Event::Sessions {
-                    room,
-                    member: caller,
-                    sessions,
-                },
-            );
-            Ok(())
-        })
-        .await?;
+    outbox::commit(state, move |st, conn, out| {
+        store::require_member(conn, &room, &caller)?;
+        if !sessions.is_empty() {
+            let mut snapshot = st.room_state(conn, &room)?;
+            snapshot.sessions.retain(|(m, _)| *m != caller);
+            snapshot.sessions.push((caller, sessions.clone()));
+            crate::require_room_fits(&Event::Room(snapshot))?;
+        }
+        st.sessions.set(room, caller, sessions.clone());
+        out.push(
+            Audience::Room(room),
+            Event::Sessions {
+                room,
+                member: caller,
+                sessions,
+            },
+        );
+        Ok(())
+    })
+    .await?;
     Ok(Response::Ok)
-}
-
-/// Whom a debug event goes to.
-enum Audience {
-    /// Every member of the room.
-    Room,
-    /// These members only.
-    Only(Vec<MemberId>),
 }
 
 /// Runs `change` as a member of `room`, then publishes the event it returns to its
@@ -867,26 +794,19 @@ where
     T: Send + 'static,
     C: FnOnce(&Shared) -> Result<(T, Option<(Audience, Event)>), ApiError> + Send + 'static,
 {
-    let st = state.clone();
-    state
-        .store
-        .run(move |conn| {
-            store::require_member(conn, &room, &caller)?;
-            let (out, event) = change(&st)?;
-            if let Some((audience, event)) = event {
-                let recipients = match audience {
-                    Audience::Room => store::room_member_ids(conn, &room)?,
-                    Audience::Only(members) => members,
-                };
-                st.hub.publish(&recipients, &event);
-            }
-            Ok(out)
-        })
-        .await
+    outbox::commit(state, move |st, conn, out| {
+        store::require_member(conn, &room, &caller)?;
+        let (value, event) = change(st)?;
+        if let Some((to, event)) = event {
+            out.push(to, event);
+        }
+        Ok(value)
+    })
+    .await
 }
 
 fn debug_event(room: RoomId, session: Option<DebugSession>) -> Option<(Audience, Event)> {
-    Some((Audience::Room, Event::Debug { room, session }))
+    Some((Audience::Room(room), Event::Debug { room, session }))
 }
 
 async fn debug_start(state: &State, caller: MemberId, room: RoomId) -> Reply {
@@ -936,7 +856,7 @@ async fn debug_instruct(
             session,
             instruction: instruction.clone(),
         };
-        Ok((instruction, Some((Audience::Only(publish), event))))
+        Ok((instruction, Some((Audience::Members(publish), event))))
     })
     .await?;
     Ok(Response::DebugInstruction(instruction))
@@ -979,4 +899,198 @@ fn debug_log(
         },
     );
     Ok(Response::Ok)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use schwitzer_proto::{Decision, MAX_EVENT_FRAME, read_frame};
+
+    use super::*;
+    use crate::hub::Subscription;
+    use crate::store::Store;
+
+    fn state() -> State {
+        Arc::new(Shared::new(Store::in_memory()))
+    }
+
+    fn member(n: u8) -> MemberId {
+        MemberId([n; 32])
+    }
+
+    /// Greets as member `n` and subscribes to their events.
+    async fn join(state: &State, n: u8) -> (MemberId, Subscription) {
+        let id = member(n);
+        let sub = state.hub.subscribe(id);
+        let hello = Request::Hello {
+            protocol: PROTOCOL_VERSION,
+            name: format!("member {n}"),
+        };
+        dispatch(state, id, hello).await.unwrap();
+        (id, sub)
+    }
+
+    /// The next event in `sub`'s queue; it must be there already: publishing happens before
+    /// `dispatch` returns.
+    async fn next(sub: &mut Subscription) -> Event {
+        let frame = sub.rx.try_recv().expect("an event is queued");
+        read_frame::<Event, _>(&mut &frame[..], MAX_EVENT_FRAME)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    fn none(sub: &mut Subscription) {
+        assert!(sub.rx.try_recv().is_err(), "no event expected");
+    }
+
+    fn drain(sub: &mut Subscription) {
+        while sub.rx.try_recv().is_ok() {}
+    }
+
+    #[tokio::test]
+    async fn a_change_reaches_every_member_once_committed_and_a_refusal_reaches_nobody() {
+        let state = state();
+        let (a, mut sa) = join(&state, 1).await;
+        let (b, mut sb) = join(&state, 2).await;
+        drain(&mut sa);
+        drain(&mut sb);
+
+        let created = dispatch(
+            &state,
+            a,
+            Request::CreateRoom {
+                name: "crew".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Room { id: room, token } = created else {
+            panic!("expected a room");
+        };
+        assert!(matches!(next(&mut sa).await, Event::Room(_)));
+        none(&mut sb);
+
+        dispatch(&state, b, Request::JoinRoom { token })
+            .await
+            .unwrap();
+        assert!(matches!(next(&mut sb).await, Event::Room(_)));
+        assert!(matches!(next(&mut sa).await, Event::Member { .. }));
+        none(&mut sa);
+
+        let project = dispatch(
+            &state,
+            a,
+            Request::CreateProject {
+                room,
+                name: "app".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let Response::Project(project) = project else {
+            panic!("expected a project");
+        };
+        assert!(matches!(next(&mut sa).await, Event::Project { .. }));
+        assert!(matches!(next(&mut sb).await, Event::Project { .. }));
+
+        dispatch(
+            &state,
+            b,
+            Request::Propose {
+                room,
+                project: project.id,
+                title: "t".into(),
+                body: String::new(),
+                waits_for: Vec::new(),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(matches!(next(&mut sa).await, Event::Task { .. }));
+        assert!(matches!(next(&mut sb).await, Event::Task { .. }));
+
+        let decide = |decision| Request::Decide {
+            room,
+            task: 1,
+            decision,
+        };
+        dispatch(&state, a, decide(Decision::Accept)).await.unwrap();
+        for sub in [&mut sa, &mut sb] {
+            let Event::Task { task, .. } = next(sub).await else {
+                panic!("expected a task");
+            };
+            assert_eq!(task.stage, Stage::Accepted);
+        }
+
+        let refused = dispatch(&state, a, decide(Decision::Approve)).await;
+        assert!(matches!(
+            refused,
+            Err(ApiError::WrongStage(Stage::Accepted))
+        ));
+        none(&mut sa);
+        none(&mut sb);
+    }
+
+    #[tokio::test]
+    async fn leaving_tells_the_leaver_and_then_the_others() {
+        let state = state();
+        let (a, mut sa) = join(&state, 1).await;
+        let (b, mut sb) = join(&state, 2).await;
+        let Response::Room { id: room, token } = dispatch(
+            &state,
+            a,
+            Request::CreateRoom {
+                name: "crew".into(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected a room");
+        };
+        dispatch(&state, b, Request::JoinRoom { token })
+            .await
+            .unwrap();
+        drain(&mut sa);
+        drain(&mut sb);
+
+        dispatch(&state, b, Request::LeaveRoom { room })
+            .await
+            .unwrap();
+        assert!(matches!(next(&mut sb).await, Event::Left { room: r } if r == room));
+        none(&mut sb);
+        assert!(matches!(next(&mut sa).await, Event::Member { .. }));
+        let Event::Sessions {
+            member, sessions, ..
+        } = next(&mut sa).await
+        else {
+            panic!("expected sessions");
+        };
+        assert_eq!(member, b);
+        assert!(sessions.is_empty());
+        none(&mut sa);
+    }
+
+    #[tokio::test]
+    async fn joining_again_publishes_nothing() {
+        let state = state();
+        let (a, mut sa) = join(&state, 1).await;
+        let Response::Room { token, .. } = dispatch(
+            &state,
+            a,
+            Request::CreateRoom {
+                name: "crew".into(),
+            },
+        )
+        .await
+        .unwrap() else {
+            panic!("expected a room");
+        };
+        drain(&mut sa);
+        dispatch(&state, a, Request::JoinRoom { token })
+            .await
+            .unwrap();
+        none(&mut sa);
+    }
 }
