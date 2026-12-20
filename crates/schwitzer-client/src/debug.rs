@@ -118,8 +118,8 @@ impl Client {
     /// The id of `room`'s running debug session, if any.
     fn current_debug(&self, room: RoomId) -> Option<DebugId> {
         lock(&self.0.rooms)
-            .get(&room)
-            .and_then(|entry| entry.state.debug.as_ref().map(|s| s.id))
+            .state(room)
+            .and_then(|state| state.debug.as_ref().map(|s| s.id))
     }
 
     /// The id of `room`'s running debug session.
@@ -198,12 +198,11 @@ impl Client {
         let pending: Vec<(RoomId, DebugId)> = {
             let rejoin = lock(&self.0.debug_rejoin);
             lock(&self.0.rooms)
-                .iter()
-                .filter(|(_, entry)| entry.server == *server)
-                .filter_map(|(room, entry)| {
-                    let session = entry.state.debug.as_ref()?;
-                    (rejoin.get(room) == Some(&session.id) && !session.members.contains(&me))
-                        .then_some((*room, session.id))
+                .of_server(server)
+                .filter_map(|(room, state)| {
+                    let session = state.debug.as_ref()?;
+                    (rejoin.get(&room) == Some(&session.id) && !session.members.contains(&me))
+                        .then_some((room, session.id))
                 })
                 .collect()
         };

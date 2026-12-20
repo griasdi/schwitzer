@@ -5,6 +5,7 @@
 mod backoff;
 mod conn;
 mod debug;
+mod fold;
 mod sync;
 
 use std::collections::HashMap;
@@ -19,6 +20,7 @@ use tokio::sync::broadcast;
 use weida::{FilesOptions, IdentitySource};
 
 use crate::conn::ServerConn;
+use crate::fold::RoomStates;
 
 pub use crate::debug::InboxEntry;
 
@@ -109,12 +111,6 @@ pub enum ClientEvent {
     },
 }
 
-/// The state of a room and the server it lives on.
-struct Entry {
-    server: ServerAddr,
-    state: RoomState,
-}
-
 struct Inner {
     member: MemberId,
     name: Mutex<String>,
@@ -124,7 +120,7 @@ struct Inner {
     events: broadcast::Sender<ClientEvent>,
     /// The rooms the user keeps, in the order they were added.
     keys: Mutex<Vec<RoomKey>>,
-    rooms: Mutex<HashMap<RoomId, Entry>>,
+    rooms: Mutex<RoomStates>,
     servers: Mutex<HashMap<ServerAddr, Arc<ServerConn>>>,
     /// Per room, the debug session's instructions this client received.
     debug_inbox: Mutex<HashMap<RoomId, (DebugId, Vec<InboxEntry>)>>,
@@ -188,9 +184,7 @@ impl Client {
         let rooms = lock(&self.0.rooms);
         keys.into_iter()
             .map(|key| {
-                let state = rooms
-                    .get(&RoomId::of(&key.token))
-                    .map(|entry| entry.state.clone());
+                let state = rooms.state(RoomId::of(&key.token)).cloned();
                 (key, state)
             })
             .collect()
@@ -329,7 +323,7 @@ impl Client {
             let idle = server.filter(|server| !keys.iter().any(|key| key.server == *server));
             (key_gone, idle)
         };
-        let state_gone = lock(&self.0.rooms).remove(&room).is_some();
+        let state_gone = lock(&self.0.rooms).remove(room);
         self.forget_debug(room);
         if let Some(server) = idle {
             let conn = lock(&self.0.servers).remove(&server);

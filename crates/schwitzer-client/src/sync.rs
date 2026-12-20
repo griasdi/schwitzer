@@ -1,19 +1,18 @@
 //! The per-server task: dial, hello, join the kept rooms, then read the event stream and
 //! apply it to the room states.
 
-use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use schwitzer_proto::{
-    ApiError, Event, MAX_EVENT_FRAME, Member, PROTOCOL_VERSION, Project, Request, Response, RoomId,
-    RoomKey, RoomState, ServerAddr, Subscribe, Task, read_frame, to_bytes,
+    ApiError, Event, MAX_EVENT_FRAME, PROTOCOL_VERSION, Request, Response, RoomId, RoomKey,
+    ServerAddr, Subscribe, read_frame, to_bytes,
 };
 use weida::TransferMeta;
 
 use crate::backoff::Backoff;
 use crate::conn::{ServerConn, Session};
-use crate::{Client, ClientError, ClientEvent, Entry, lock};
+use crate::{Client, ClientError, ClientEvent, lock};
 
 const FIRST_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_BACKOFF: Duration = Duration::from_secs(30);
@@ -119,7 +118,7 @@ impl Client {
         within_stall(out.write_all(&to_bytes(&Subscribe {}))).await?;
         out.finish()?;
         let mut stream = within_stall(reply.recv()).await?;
-        let mut seen = HashSet::new();
+        lock(&self.0.rooms).begin_backlog(&conn.addr);
         let mut ready = false;
         loop {
             let frame = read_frame::<Event, _>(&mut stream, MAX_EVENT_FRAME);
@@ -136,10 +135,15 @@ impl Client {
                 Event::Ready => {
                     ready = true;
                     backoff.reset();
-                    self.drop_unseen(&conn.addr, &seen);
+                    // The user is no longer in the rooms the backlog lacked.
+                    let gone = lock(&self.0.rooms).end_backlog(&conn.addr);
+                    for room in gone {
+                        self.forget_debug(room);
+                        self.emit(ClientEvent::RoomRemoved(room));
+                    }
                     self.rejoin_debug(&conn.addr);
                 }
-                event => self.apply(&conn.addr, event, &mut seen),
+                event => self.apply(&conn.addr, event),
             }
         }
     }
@@ -195,15 +199,14 @@ impl Client {
 
     fn gone_message(&self, room: RoomId) -> String {
         let label = lock(&self.0.rooms)
-            .get(&room)
-            .map_or_else(|| room.short(), |e| e.state.name.clone());
+            .state(room)
+            .map_or_else(|| room.short(), |state| state.name.clone());
         format!("room {label} no longer exists")
     }
 
     /// Applies one event of `server`'s stream to the room states and tells the application.
-    fn apply(&self, server: &ServerAddr, event: Event, seen: &mut HashSet<RoomId>) {
-        let changed = match event {
-            Event::Ready => return,
+    fn apply(&self, server: &ServerAddr, event: Event) {
+        match event {
             Event::Left { room } => {
                 self.forget_room(room);
                 return;
@@ -241,126 +244,18 @@ impl Client {
                 self.receive_instruction(room, session, instruction);
                 return;
             }
-            Event::Debug { room, session } => {
-                if !self.update(room, |state| state.debug = session) {
-                    return;
-                }
-                self.sync_debug(room);
-                room
-            }
-            Event::Room(state) => {
-                seen.insert(state.id);
-                let room = state.id;
-                lock(&self.0.rooms).insert(
-                    room,
-                    Entry {
-                        server: server.clone(),
-                        state,
-                    },
-                );
-                self.sync_debug(room);
-                room
-            }
-            Event::Task { room, task } => {
-                if !self.update(room, |state| upsert_task(state, task)) {
-                    return;
-                }
-                room
-            }
-            Event::Member { room, member } => {
-                if !self.update(room, |state| upsert_member(state, member)) {
-                    return;
-                }
-                room
-            }
-            Event::Sessions {
-                room,
-                member,
-                sessions,
-            } => {
-                let found = self.update(room, |state| {
-                    state.sessions.retain(|(id, _)| *id != member);
-                    if !sessions.is_empty() {
-                        state.sessions.push((member, sessions));
-                    }
-                });
-                if !found {
-                    return;
-                }
-                room
-            }
-            Event::Project { room, project } => {
-                if !self.update(room, |state| upsert_project(state, project)) {
-                    return;
-                }
-                room
-            }
-            Event::ProjectDeleted { room, project } => {
-                if !self.update(room, |state| state.projects.retain(|p| p.id != project)) {
-                    return;
-                }
-                room
-            }
+            _ => {}
+        }
+        let change = lock(&self.0.rooms).apply(server, event);
+        let Some(change) = change else {
+            return;
         };
-        let state = lock(&self.0.rooms)
-            .get(&changed)
-            .map(|entry| entry.state.clone());
+        if change.debug {
+            self.sync_debug(change.room);
+        }
+        let state = lock(&self.0.rooms).state(change.room).cloned();
         if let Some(state) = state {
             self.emit(ClientEvent::Room(Box::new(state)));
         }
-    }
-
-    /// Runs `change` on the state of `room`; false when the room is not known.
-    fn update(&self, room: RoomId, change: impl FnOnce(&mut RoomState)) -> bool {
-        match lock(&self.0.rooms).get_mut(&room) {
-            Some(entry) => {
-                change(&mut entry.state);
-                true
-            }
-            None => false,
-        }
-    }
-
-    /// Removes the rooms of `server` that its backlog did not contain, with their debug inbox
-    /// and rejoin wish: the user is no longer in them.
-    fn drop_unseen(&self, server: &ServerAddr, seen: &HashSet<RoomId>) {
-        let stale: Vec<RoomId> = {
-            let mut rooms = lock(&self.0.rooms);
-            let stale = rooms
-                .iter()
-                .filter(|(id, entry)| entry.server == *server && !seen.contains(id))
-                .map(|(id, _)| *id)
-                .collect::<Vec<_>>();
-            for room in &stale {
-                rooms.remove(room);
-            }
-            stale
-        };
-        for room in stale {
-            self.forget_debug(room);
-            self.emit(ClientEvent::RoomRemoved(room));
-        }
-    }
-}
-
-fn upsert_task(state: &mut RoomState, task: Task) {
-    match state.tasks.binary_search_by_key(&task.number, |t| t.number) {
-        Ok(i) => state.tasks[i] = task,
-        Err(i) => state.tasks.insert(i, task),
-    }
-}
-
-/// Keeps the projects ordered by id.
-fn upsert_project(state: &mut RoomState, project: Project) {
-    match state.projects.binary_search_by_key(&project.id, |p| p.id) {
-        Ok(i) => state.projects[i] = project,
-        Err(i) => state.projects.insert(i, project),
-    }
-}
-
-fn upsert_member(state: &mut RoomState, member: Member) {
-    match state.members.iter_mut().find(|m| m.id == member.id) {
-        Some(existing) => *existing = member,
-        None => state.members.push(member),
     }
 }
