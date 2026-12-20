@@ -7,7 +7,7 @@ use schwitzer_proto::{Part, RoomId};
 
 use super::list::reveal;
 use super::logic::Group;
-use super::revisions::TaskPage;
+use super::open_task::Back;
 use super::{App, Expanded, Message, Page, pages};
 
 impl App {
@@ -16,10 +16,10 @@ impl App {
         if !self.show_main_for_input() {
             return Task::none();
         }
-        if matches!(self.expanded, Some(Expanded::Task(_))) {
-            self.reset_drafts();
-        }
-        self.expanded = Some(Expanded::New { idea });
+        let Some(room) = self.selected else {
+            return Task::none();
+        };
+        self.open_task.open(room, Expanded::New { idea });
         self.collapsed.remove(if idea {
             &Group::Ideas
         } else {
@@ -51,22 +51,21 @@ impl App {
             self.sync_project_form();
         }
         self.page = Page::Main;
-        if self.expanded != Some(Expanded::Task(number)) {
-            self.reset_drafts();
-        }
-        self.expanded = Some(Expanded::Task(number));
+        self.open_task.open(room, Expanded::Task(number));
         self.collapsed.remove(&group);
         reveal("open-task")
     }
 
     /// Opens task `number` in the list, or closes it when it is open.
     pub(super) fn toggle_task(&mut self, number: u64) -> Task<Message> {
-        if self.expanded == Some(Expanded::Task(number)) {
-            self.close_task();
+        let Some(room) = self.selected else {
+            return Task::none();
+        };
+        if self.open_task.is(room, number) {
+            self.open_task.close();
             return Task::none();
         }
-        self.reset_drafts();
-        self.expanded = Some(Expanded::Task(number));
+        self.open_task.open(room, Expanded::Task(number));
         reveal("open-task")
     }
 
@@ -79,28 +78,21 @@ impl App {
         if self.confirm.take().is_some() {
             return Task::none();
         }
-        if self.annotating.take().is_some() {
-            return Task::none();
-        }
-        if self.task_page.take().is_some() {
-            return reveal("open-task");
-        }
-        if self.expanded.take().is_some() {
-            self.reset_drafts();
-            return Task::none();
-        }
-        match self.page.parent() {
-            Some(parent) => self.open_page(parent),
-            None => Task::none(),
+        match self.open_task.back() {
+            Back::Comment | Back::Task => Task::none(),
+            Back::Page => reveal("open-task"),
+            Back::Nothing => match self.page.parent() {
+                Some(parent) => self.open_page(parent),
+                None => Task::none(),
+            },
         }
     }
 
     /// Opens the reading page for `part` of the open task.
     pub(super) fn read(&mut self, part: Part) -> Task<Message> {
-        let Some(Expanded::Task(task)) = self.expanded else {
+        if !self.open_task.read(part) {
             return Task::none();
-        };
-        self.task_page = Some(TaskPage::Reading { task, part });
+        }
         operation::snap_to(pages::BODY_ID, operation::RelativeOffset::START)
     }
 
@@ -112,23 +104,22 @@ impl App {
         }
         if self.page != Page::Main {
             self.page = Page::Main;
-            self.reset_drafts();
+            self.open_task.close();
         }
-        self.task_page = None;
+        self.open_task.page = None;
         true
     }
 
-    /// Opens `page` at its top. Drafts and a pending confirmation stay only when it is open
-    /// already. The first-start page stays until its confirmation.
+    /// Opens `page` at its top and closes the open task. A pending confirmation stays only when
+    /// the page is open already. The first-start page stays until its confirmation.
     pub(super) fn open_page(&mut self, page: Page) -> Task<Message> {
         if self.page == Page::FirstStart {
             return Task::none();
         }
         if self.page != page {
-            self.reset_drafts();
             self.confirm = None;
         }
-        self.expanded = None;
+        self.open_task.close();
         self.page = page;
         self.sync_project_form();
         operation::snap_to(pages::BODY_ID, operation::RelativeOffset::START)
@@ -139,9 +130,8 @@ impl App {
         if let Some(room) = self.selected {
             self.choose_project(room, id);
         }
-        self.expanded = None;
+        self.open_task.close();
         self.confirm = None;
-        self.reset_drafts();
         self.sync_project_form();
         // A repo cloned a moment ago shows as soon as its project is opened.
         self.read_project_dirs();
@@ -150,29 +140,9 @@ impl App {
     pub(super) fn select(&mut self, room: Option<RoomId>) {
         if self.selected != room {
             self.selected = room;
-            self.expanded = None;
+            self.open_task.close();
             self.confirm = None;
-            self.reset_drafts();
             self.sync_project_form();
         }
-    }
-
-    /// Closes the open task and drops its drafts.
-    pub(super) fn close_task(&mut self) {
-        self.expanded = None;
-        self.reset_drafts();
-    }
-
-    /// Drops the open task's drafts and unfolds its Proposal and Plan: the next task opens with
-    /// both shown.
-    pub(super) fn reset_drafts(&mut self) {
-        self.task_draft = None;
-        self.plan_draft = None;
-        self.proposal_folded = false;
-        self.plan_folded = false;
-        self.forms.note.clear();
-        self.task_page = None;
-        self.annotating = None;
-        self.show_resolved = false;
     }
 }

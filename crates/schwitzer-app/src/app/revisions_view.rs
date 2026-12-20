@@ -15,7 +15,7 @@ use super::{App, Message, list, pages};
 use crate::theme::{self, MEDIUM, SP_1, SP_2, SP_3, TS_14};
 
 pub fn page<'a>(app: &'a App, state: &'a RoomState, task: &'a Task) -> Element<'a, Message> {
-    let (id, title, content) = match &app.task_page {
+    let (id, title, content) = match &app.open_task.page {
         Some(TaskPage::History {
             part,
             versions,

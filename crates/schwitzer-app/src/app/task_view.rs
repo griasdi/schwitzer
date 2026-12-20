@@ -29,7 +29,7 @@ pub fn view<'a>(
     let n = task.number;
     let editable = task.is_open();
     let mut icons = row![];
-    if app.task_draft.is_none() {
+    if app.open_task.task_draft.is_none() {
         icons = icons.push(icon_button(
             "copy-details",
             Icon::Copy,
@@ -77,7 +77,7 @@ pub fn view<'a>(
             ));
         }
     }
-    if editable && app.task_draft.is_none() {
+    if editable && app.open_task.task_draft.is_none() {
         icons = icons.push(icon_button(
             "edit-task",
             Icon::Pencil,
@@ -87,7 +87,7 @@ pub fn view<'a>(
             theme::button_ghost,
         ));
     }
-    if app.task_draft.is_none() && task.details_version > 1 {
+    if app.open_task.task_draft.is_none() && task.details_version > 1 {
         icons = icons.push(icon_button(
             "history-details",
             Icon::History,
@@ -311,7 +311,7 @@ fn details<'a>(
         ]
         .align_y(Alignment::Center)
     };
-    if let Some(draft) = &app.task_draft {
+    if let Some(draft) = &app.open_task.task_draft {
         let idea = task.stage == Stage::Idea;
         let titled = !draft.title.trim().is_empty();
         let mut buttons = row![
@@ -370,7 +370,7 @@ fn details<'a>(
     if task.body.is_empty() && !task.annotations.iter().any(|a| a.part == Part::Details) {
         return None;
     }
-    let open = !app.proposal_folded;
+    let open = !app.open_task.proposal_folded;
     let mut col = column![fold_head(
         "fold-proposal",
         open,
@@ -468,7 +468,7 @@ fn actions<'a>(app: &'a App, state: &'a RoomState, task: &'a Task) -> Option<Ele
             },
         ));
     }
-    if task.stage == Stage::Idea && app.task_draft.is_none() {
+    if task.stage == Stage::Idea && app.open_task.task_draft.is_none() {
         any = true;
         row = row.push(text_button(
             "write-up",
@@ -553,7 +553,7 @@ fn plan<'a>(
     .spacing(SP_2)
     .align_y(Alignment::Center);
     head = head.push(Space::new().width(Length::Fill));
-    if ready && app.plan_draft.is_none() {
+    if ready && app.open_task.plan_draft.is_none() {
         head = head.push(icon_button(
             "read-plan",
             Icon::Expand,
@@ -571,7 +571,7 @@ fn plan<'a>(
             theme::button_ghost,
         ));
     }
-    if app.plan_draft.is_none() && task.plan_version > 1 {
+    if app.open_task.plan_draft.is_none() && task.plan_version > 1 {
         head = head.push(icon_button(
             "history-plan",
             Icon::History,
@@ -581,7 +581,7 @@ fn plan<'a>(
             theme::button_ghost,
         ));
     }
-    if editable && app.plan_draft.is_none() {
+    if editable && app.open_task.plan_draft.is_none() {
         head = head.push(widgets::icon_button(
             "edit-plan",
             Icon::Pencil,
@@ -591,8 +591,8 @@ fn plan<'a>(
             theme::button_ghost,
         ));
     }
-    let Some(draft) = &app.plan_draft else {
-        let open = !app.plan_folded;
+    let Some(draft) = &app.open_task.plan_draft else {
+        let open = !app.open_task.plan_folded;
         let col = column![fold_head(
             "fold-plan",
             open,
@@ -823,19 +823,19 @@ fn notes<'a>(app: &'a App, state: &'a RoomState, task: &'a Task) -> Element<'a, 
             Some(Message::CopyText(TaskText::Note(i))),
             theme::button_ghost,
         ));
-        let body = match app.open_md.notes.get(i) {
+        let body = match app.open_task.md.notes.get(i) {
             Some(md) => reading::markdown(app, md),
             None => read_text(&note.text).into(),
         };
         col = col.push(column![who, body].spacing(SP_1));
     }
-    let entered = !app.forms.note.trim().is_empty();
+    let entered = !app.open_task.note.trim().is_empty();
     col.push(
         row![
             widgets::input(
                 "note-input",
                 "Add a note",
-                &app.forms.note,
+                &app.open_task.note,
                 Message::NoteInput,
                 Message::AddNote,
             ),

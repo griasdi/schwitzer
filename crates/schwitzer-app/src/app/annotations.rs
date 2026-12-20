@@ -3,7 +3,7 @@
 
 use iced::Task;
 use iced::widget::{operation, text_editor};
-use schwitzer_proto::{Part, Request, Response};
+use schwitzer_proto::{Part, Request, Response, RoomId};
 
 use super::{App, Message};
 use crate::bridge::{call, fire};
@@ -27,10 +27,10 @@ impl App {
         if !task.is_open() {
             return Task::none();
         }
-        let Some(block) = self.open_md.part(part).blocks.get(index) else {
+        let Some(block) = self.open_task.md.part(part).blocks.get(index) else {
             return Task::none();
         };
-        self.annotating = Some(AnnotationDraft {
+        self.open_task.annotating = Some(AnnotationDraft {
             task: task.number,
             part,
             quote: block.quote.clone(),
@@ -42,7 +42,7 @@ impl App {
     }
 
     pub(super) fn annotation_action(&mut self, action: text_editor::Action) -> Task<Message> {
-        if let Some(draft) = &mut self.annotating {
+        if let Some(draft) = &mut self.open_task.annotating {
             draft.text.perform(action);
         }
         Task::none()
@@ -52,7 +52,7 @@ impl App {
         let Some((room, _)) = self.open_ids() else {
             return Task::none();
         };
-        let Some(draft) = &mut self.annotating else {
+        let Some(draft) = &mut self.open_task.annotating else {
             return Task::none();
         };
         let text = draft.text.text();
@@ -60,6 +60,7 @@ impl App {
             return Task::none();
         }
         draft.sending = true;
+        let number = draft.task;
         let req = Request::Annotate {
             room,
             task: draft.task,
@@ -68,19 +69,24 @@ impl App {
             quote: draft.quote.clone(),
             text,
         };
-        call(self.request(room, req), Message::AnnotationSaved)
+        call(self.request(room, req), move |r| {
+            Message::AnnotationSaved(room, number, r)
+        })
     }
 
-    pub(super) fn annotation_saved(&mut self, result: Result<Response, String>) -> Task<Message> {
+    pub(super) fn annotation_saved(
+        &mut self,
+        room: RoomId,
+        number: u64,
+        result: Result<Response, String>,
+    ) -> Task<Message> {
         match result {
             Ok(_) => {
-                self.annotating = None;
+                self.open_task.annotation_saved(room, number);
                 self.notify("Comment added");
             }
             Err(e) => {
-                if let Some(draft) = &mut self.annotating {
-                    draft.sending = false;
-                }
+                self.open_task.annotation_failed(room, number);
                 self.banner = Some(e);
             }
         }

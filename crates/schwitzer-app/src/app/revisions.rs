@@ -1,14 +1,15 @@
 //! The open task's page over the list: its details or plan for reading, its history, and the
 //! review of an agent's suggestion. Loading the history and a suggestion, choosing a version,
-//! restoring it into the editor, applying or discarding a suggestion, and keeping the page in
-//! step with the room. The pages are drawn in `reading.rs` and `revisions_view.rs`.
+//! restoring it into the editor, and applying or discarding a suggestion; `OpenTask::settle`
+//! keeps the page in step with the room. The pages are drawn in `reading.rs` and
+//! `revisions_view.rs`.
 
 use iced::Task;
 use iced::widget::operation;
-use schwitzer_proto::{Part, Request, Response, Revision, Suggestion, Task as RoomTask};
+use schwitzer_proto::{Part, Request, Response, Revision, RoomId, Suggestion, Task as RoomTask};
 
 use super::logic::{self, DiffLine};
-use super::{App, Message, Page, pages};
+use super::{App, Message, pages};
 use crate::bridge::call;
 
 /// What fills the window in place of the open task's list: its details or plan for reading, the
@@ -50,7 +51,7 @@ pub(super) struct LoadedSuggestion {
 
 impl LoadedSuggestion {
     /// Recomputes the diff against the task's current text.
-    fn rediff(&mut self, task: &RoomTask) {
+    pub(super) fn rediff(&mut self, task: &RoomTask) {
         let part = self.suggestion.part;
         self.against = task.version(part);
         self.diff = logic::diff_lines(
@@ -87,7 +88,7 @@ fn top() -> Task<Message> {
 }
 
 impl App {
-    fn history_request(&self, task: u64, part: Part) -> Task<Message> {
+    pub(super) fn history_request(&self, task: u64, part: Part) -> Task<Message> {
         let Some(room) = self.selected else {
             return Task::none();
         };
@@ -102,7 +103,7 @@ impl App {
             return Task::none();
         };
         let number = task.number;
-        self.task_page = Some(TaskPage::History {
+        self.open_task.page = Some(TaskPage::History {
             task: number,
             part,
             versions: None,
@@ -114,7 +115,7 @@ impl App {
 
     /// Closes the revisions page and shows `banner`: what was loading did not arrive.
     fn revisions_failed(&mut self, banner: String) {
-        self.task_page = None;
+        self.open_task.page = None;
         self.banner = Some(banner);
     }
 
@@ -130,7 +131,7 @@ impl App {
             versions,
             selected,
             diff,
-        }) = &mut self.task_page
+        }) = &mut self.open_task.page
         else {
             return Task::none();
         };
@@ -156,7 +157,7 @@ impl App {
             selected,
             diff,
             ..
-        }) = &mut self.task_page
+        }) = &mut self.open_task.page
         {
             *selected = version;
             *diff = diff_for(*part, list, version);
@@ -170,7 +171,7 @@ impl App {
             part,
             versions: Some(list),
             ..
-        }) = &self.task_page
+        }) = &self.open_task.page
         else {
             return Task::none();
         };
@@ -179,7 +180,7 @@ impl App {
         };
         let part = *part;
         let (title, text) = (rev.title.clone(), rev.text.clone());
-        self.task_page = None;
+        self.open_task.page = None;
         self.notify(&format!(
             "Version {version} is in the editor; Save makes it the newest version"
         ));
@@ -194,7 +195,7 @@ impl App {
             return Task::none();
         };
         let (room, number) = (state.id, task.number);
-        self.task_page = Some(TaskPage::Suggestion {
+        self.open_task.page = Some(TaskPage::Suggestion {
             task: number,
             id,
             loaded: None,
@@ -218,7 +219,7 @@ impl App {
         loaded_id: u64,
         result: Result<Response, String>,
     ) -> Task<Message> {
-        let Some(TaskPage::Suggestion { id, .. }) = &self.task_page else {
+        let Some(TaskPage::Suggestion { id, .. }) = &self.open_task.page else {
             return Task::none();
         };
         if *id != loaded_id {
@@ -241,7 +242,7 @@ impl App {
                     diff: Vec::new(),
                 };
                 loaded.rediff(task);
-                if let Some(TaskPage::Suggestion { loaded: slot, .. }) = &mut self.task_page {
+                if let Some(TaskPage::Suggestion { loaded: slot, .. }) = &mut self.open_task.page {
                     *slot = Some(loaded);
                 }
             }
@@ -258,7 +259,7 @@ impl App {
         };
         let Some(TaskPage::Suggestion {
             id: shown, busy, ..
-        }) = &mut self.task_page
+        }) = &mut self.open_task.page
         else {
             return Task::none();
         };
@@ -272,97 +273,39 @@ impl App {
                 task: number,
                 suggestion: id,
             };
-            call(self.request(room, req), Message::SuggestionApplied)
+            call(self.request(room, req), move |r| {
+                Message::SuggestionApplied(room, number, id, r)
+            })
         } else {
             let req = Request::DiscardSuggestion {
                 room,
                 task: number,
                 suggestion: id,
             };
-            call(self.request(room, req), Message::SuggestionDiscarded)
+            call(self.request(room, req), move |r| {
+                Message::SuggestionDiscarded(room, number, id, r)
+            })
         }
     }
 
     pub(super) fn suggestion_settled(
         &mut self,
+        room: RoomId,
+        number: u64,
+        id: u64,
         result: Result<Response, String>,
         done: &str,
     ) -> Task<Message> {
         match result {
             Ok(_) => {
-                if matches!(self.task_page, Some(TaskPage::Suggestion { .. })) {
-                    self.task_page = None;
-                }
+                self.open_task.suggestion_settled(room, number, id);
                 self.notify(done);
             }
             Err(e) => {
-                if let Some(TaskPage::Suggestion { busy, .. }) = &mut self.task_page {
-                    *busy = false;
-                }
+                self.open_task.suggestion_failed(room, number, id);
                 self.banner = Some(e);
             }
         }
         Task::none()
-    }
-
-    /// Keeps the page in step with the room: closes it when the main page, the open task, the
-    /// text read or the suggestion went away (Ctrl+N, Ctrl+, , a room or project switch, a task
-    /// that vanished or lost its plan), reloads a history that a new version made stale and
-    /// recomputes a suggestion's diff after its part changed.
-    pub(super) fn settle_task_page(&mut self) -> Task<Message> {
-        let Some(mut page) = self.task_page.take() else {
-            return Task::none();
-        };
-        let page_task = match &page {
-            TaskPage::Reading { task, .. }
-            | TaskPage::History { task, .. }
-            | TaskPage::Suggestion { task, .. } => *task,
-        };
-        let Some((_, open)) = self
-            .open()
-            .filter(|(_, t)| self.page == Page::Main && t.number == page_task)
-        else {
-            return Task::none();
-        };
-        let mut reload = None;
-        match &mut page {
-            TaskPage::Reading { part, .. } => {
-                if !logic::has_text(open, *part) {
-                    return Task::none();
-                }
-            }
-            TaskPage::History {
-                task,
-                part,
-                versions,
-                ..
-            } => {
-                let newest = versions
-                    .as_ref()
-                    .map(|l| l.first().map_or(0, |v| v.version));
-                if newest.is_some_and(|v| v != open.version(*part)) {
-                    *versions = None;
-                    reload = Some((*task, *part));
-                }
-            }
-            TaskPage::Suggestion {
-                id, loaded, busy, ..
-            } => {
-                if !*busy && !open.suggestions.iter().any(|s| s.id == *id) {
-                    self.notify("The suggestion was applied or discarded");
-                    return Task::none();
-                }
-                if let Some(l) = loaded
-                    && l.against != open.version(l.suggestion.part)
-                {
-                    l.rediff(open);
-                }
-            }
-        }
-        self.task_page = Some(page);
-        match reload {
-            Some((task, part)) => self.history_request(task, part),
-            None => Task::none(),
-        }
     }
 }

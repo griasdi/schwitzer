@@ -28,8 +28,8 @@ pub(super) fn reveal_task_editor() -> Task<Message> {
 impl App {
     /// Opens the editor of the open task's title and details with `title` and `body`.
     pub(super) fn begin_task_edit(&mut self, title: String, body: &str) -> Task<Message> {
-        self.proposal_folded = false;
-        self.task_draft = Some(TaskDraft {
+        self.open_task.proposal_folded = false;
+        self.open_task.task_draft = Some(TaskDraft {
             title,
             body: text_editor::Content::with_text(body),
         });
@@ -38,13 +38,13 @@ impl App {
 
     /// Opens the editor of the open task's plan with `text`.
     pub(super) fn begin_plan_edit(&mut self, text: &str) -> Task<Message> {
-        self.plan_folded = false;
-        self.plan_draft = Some(text_editor::Content::with_text(text));
+        self.open_task.plan_folded = false;
+        self.open_task.plan_draft = Some(text_editor::Content::with_text(text));
         reveal_bottom("plan")
     }
 
     pub(super) fn propose(&mut self) -> Task<Message> {
-        let Some(Expanded::New { idea }) = self.expanded else {
+        let Some(Expanded::New { idea }) = self.open_task.expanded() else {
             return Task::none();
         };
         let Some((room, project)) = self.selected_ids() else {
@@ -79,8 +79,8 @@ impl App {
             Ok(response) => {
                 self.forms.proposal_title.clear();
                 self.forms.proposal_body = text_editor::Content::new();
-                if matches!(self.expanded, Some(Expanded::New { .. })) {
-                    self.expanded = None;
+                if matches!(self.open_task.expanded(), Some(Expanded::New { .. })) {
+                    self.open_task.close();
                 }
                 let idea = matches!(&response, Response::Task(t) if t.stage == Stage::Idea);
                 self.notify(if idea { "Idea added" } else { "Task proposed" });
@@ -188,68 +188,84 @@ impl App {
     }
 
     pub(super) fn save_task(&mut self) -> Task<Message> {
-        let (Some((state, task)), Some(draft)) = (self.open(), &self.task_draft) else {
+        let (Some((state, task)), Some(draft)) = (self.open(), &self.open_task.task_draft) else {
             return Task::none();
         };
         if draft.title.trim().is_empty() {
             return Task::none();
         }
-        let room = state.id;
+        let (room, number) = (state.id, task.number);
         let req = Request::EditTask {
             room,
-            task: task.number,
+            task: number,
             title: draft.title.clone(),
             body: draft.body.text(),
             plan: task.plan.clone(),
         };
-        call(self.request(room, req), Message::TaskSaved)
+        call(self.request(room, req), move |r| {
+            Message::TaskSaved(room, number, r)
+        })
     }
 
     /// Writes the open idea up into a proposal with the draft's title and body.
     pub(super) fn propose_idea(&self) -> Task<Message> {
-        let (Some((state, task)), Some(draft)) = (self.open(), &self.task_draft) else {
+        let (Some((state, task)), Some(draft)) = (self.open(), &self.open_task.task_draft) else {
             return Task::none();
         };
         if task.stage != Stage::Idea || draft.title.trim().is_empty() {
             return Task::none();
         }
-        let room = state.id;
+        let (room, number) = (state.id, task.number);
         let req = Request::ProposeIdea {
             room,
-            task: task.number,
+            task: number,
             title: draft.title.clone(),
             body: draft.body.text(),
             waits_for: Vec::new(),
         };
-        call(self.request(room, req), Message::TaskSaved)
+        call(self.request(room, req), move |r| {
+            Message::TaskSaved(room, number, r)
+        })
     }
 
-    pub(super) fn task_saved(&mut self, result: Result<Response, String>) -> Task<Message> {
+    pub(super) fn task_saved(
+        &mut self,
+        room: RoomId,
+        number: u64,
+        result: Result<Response, String>,
+    ) -> Task<Message> {
         match result {
-            Ok(_) => self.task_draft = None,
+            Ok(_) => self.open_task.task_saved(room, number),
             Err(e) => self.banner = Some(e),
         }
         Task::none()
     }
 
     pub(super) fn save_plan(&self) -> Task<Message> {
-        let (Some((state, task)), Some(draft)) = (self.open(), &self.plan_draft) else {
+        let (Some((state, task)), Some(draft)) = (self.open(), &self.open_task.plan_draft) else {
             return Task::none();
         };
-        let room = state.id;
+        let (room, number) = (state.id, task.number);
         let req = Request::EditTask {
             room,
-            task: task.number,
+            task: number,
             title: task.title.clone(),
             body: task.body.clone(),
             plan: draft.text(),
         };
-        call(self.request(room, req), Message::PlanSaved)
+        call(self.request(room, req), move |r| {
+            Message::PlanSaved(room, number, r)
+        })
     }
 
-    pub(super) fn plan_saved(&mut self, result: Result<Response, String>) -> Task<Message> {
+    pub(super) fn plan_saved(
+        &mut self,
+        room: RoomId,
+        number: u64,
+        result: Result<Response, String>,
+    ) -> Task<Message> {
         match result {
-            Ok(_) => self.plan_draft = None,
+            Ok(_) => self.open_task.plan_saved(room, number),
             Err(e) => self.banner = Some(e),
         }
         Task::none()
@@ -259,7 +275,7 @@ impl App {
         let Some((room, task)) = self.open_ids() else {
             return Task::none();
         };
-        let text = self.forms.note.trim();
+        let text = self.open_task.note.trim();
         if text.is_empty() {
             return Task::none();
         }
@@ -269,12 +285,19 @@ impl App {
             text: text.to_owned(),
             agent: None,
         };
-        call(self.request(room, req), Message::NoteAdded)
+        call(self.request(room, req), move |r| {
+            Message::NoteAdded(room, task, r)
+        })
     }
 
-    pub(super) fn note_added(&mut self, result: Result<Response, String>) -> Task<Message> {
+    pub(super) fn note_added(
+        &mut self,
+        room: RoomId,
+        number: u64,
+        result: Result<Response, String>,
+    ) -> Task<Message> {
         match result {
-            Ok(_) => self.forms.note.clear(),
+            Ok(_) => self.open_task.note_added(room, number),
             Err(e) => self.banner = Some(e),
         }
         Task::none()
@@ -303,8 +326,8 @@ impl App {
                     .selected_state()
                     .and_then(|s| s.projects.iter().find(|p| p.id == task.project))
                     .map_or_else(|| format!("#{}", task.project), |p| p.name.clone());
-                if self.expanded == Some(Expanded::Task(task.number)) {
-                    self.close_task();
+                if self.open_task.task().is_some_and(|(_, n)| n == task.number) {
+                    self.open_task.close();
                 }
                 self.notify(&format!("#{} moved to {target}", task.number));
             }
@@ -390,7 +413,7 @@ impl App {
             anchor,
             dy: None,
         });
-        self.close_task();
+        self.open_task.close();
         list_top_of(format!("task-{number}")).map(move |dy| Message::AcceptPlaced(number, dy))
     }
 
@@ -459,7 +482,7 @@ impl App {
         };
         let here = self.selected == Some(room)
             && self.page == Page::Main
-            && self.expanded.is_none()
+            && self.open_task.expanded().is_none()
             && self.selected_project().map(|p| p.id) == Some(r.project);
         if here {
             return_to(r.anchor, r.dy.unwrap_or(SP_2))

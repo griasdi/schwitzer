@@ -13,6 +13,7 @@ mod live;
 pub mod logic;
 mod main_view;
 mod navigation;
+mod open_task;
 mod pages;
 mod plugins;
 mod projects;
@@ -49,6 +50,7 @@ use serde::{Deserialize, Serialize};
 use self::chrome::RoomChoice;
 use self::list::reveal_bottom;
 use self::logic::{Group, ServerStatus};
+use self::open_task::{OpenTask, Settled};
 use self::revisions::TaskPage;
 use self::rooms::Rooms;
 use crate::bridge::{self, ClientKey, call};
@@ -234,12 +236,12 @@ pub enum Message {
     EditBody(text_editor::Action),
     SaveTask,
     ProposeIdea,
-    TaskSaved(Result<Response, String>),
+    TaskSaved(RoomId, u64, Result<Response, String>),
     EditPlan,
     CancelEditPlan,
     PlanAction(text_editor::Action),
     SavePlan,
-    PlanSaved(Result<Response, String>),
+    PlanSaved(RoomId, u64, Result<Response, String>),
     /// Shows the history of the open task's details or plan.
     OpenHistory(Part),
     HistoryLoaded(u64, Part, Result<Response, String>),
@@ -250,14 +252,15 @@ pub enum Message {
     SuggestionLoaded(u64, Result<Response, String>),
     ApplySuggestion(u64),
     DiscardSuggestion(u64),
-    SuggestionApplied(Result<Response, String>),
-    SuggestionDiscarded(Result<Response, String>),
+    /// Room, task and suggestion id of the reply.
+    SuggestionApplied(RoomId, u64, u64, Result<Response, String>),
+    SuggestionDiscarded(RoomId, u64, u64, Result<Response, String>),
     /// Opens the comment editor under block `usize` of the part.
     Annotate(Part, usize),
     AnnotationAction(text_editor::Action),
     CancelAnnotation,
     SaveAnnotation,
-    AnnotationSaved(Result<Response, String>),
+    AnnotationSaved(RoomId, u64, Result<Response, String>),
     /// Marks a comment resolved (`true`) or open again.
     ResolveAnnotation(u64, bool),
     ToggleResolved,
@@ -273,7 +276,7 @@ pub enum Message {
     Unclaim(u64),
     NoteInput(String),
     AddNote,
-    NoteAdded(Result<Response, String>),
+    NoteAdded(RoomId, u64, Result<Response, String>),
     Published(RoomId, Result<(), String>),
     /// Puts a Markdown text of the open task on the clipboard.
     CopyText(logic::TaskText),
@@ -393,8 +396,8 @@ pub enum FolderFor {
     ProjectsDir,
 }
 
-/// The inputs of the settings page, the draft of a new task and the note field of the open
-/// task. `resume.json` stores it as it is.
+/// The inputs of the settings page and the draft of a new task. `resume.json` stores it as it
+/// is.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Forms {
     server_url: String,
@@ -415,7 +418,6 @@ struct Forms {
     /// The quick idea field above the sessions.
     #[serde(default, with = "resume::editor")]
     quick_idea: text_editor::Content,
-    note: String,
 }
 
 /// The unsaved title and body of the task being edited.
@@ -538,8 +540,6 @@ pub struct App {
     page: Page,
     /// The unfolded entry of the About page.
     license_open: Option<usize>,
-    /// The task or draft open in place in the list.
-    expanded: Option<Expanded>,
     /// The danger action asked to confirm on a settings page.
     confirm: Option<Confirm>,
     /// Folded groups of the list.
@@ -548,13 +548,8 @@ pub struct App {
     sessions_open: bool,
     /// Whether the member list under the header bar is unfolded.
     members_open: bool,
-    /// Whether the open task's Proposal block is folded; every task opens unfolded.
-    proposal_folded: bool,
-    /// Whether the open task's Plan block is folded; every task opens unfolded.
-    plan_folded: bool,
-    /// The sub-page of open task `n` that fills the main page: its text for reading, its
-    /// history or a suggestion under review; on the main page only, not kept over a restart.
-    task_page: Option<revisions::TaskPage>,
+    /// The task or draft open in place in the list, with its drafts and sub-page.
+    open_task: OpenTask,
     /// The task whose pick is under way.
     picking: Option<u64>,
     /// The open proposal accepted last, until the list returned to its place.
@@ -568,14 +563,6 @@ pub struct App {
     /// opens no second dialog.
     folder_dialog: bool,
     forms: Forms,
-    task_draft: Option<TaskDraft>,
-    plan_draft: Option<text_editor::Content>,
-    /// Details, plan and notes of the open task, parsed as Markdown.
-    open_md: OpenMarkdown,
-    /// The comment being written on a block of the open task.
-    annotating: Option<annotations::AnnotationDraft>,
-    /// Whether the open task shows resolved comments.
-    show_resolved: bool,
     banner: Option<String>,
     notice: Option<Notice>,
     local_sessions: Vec<LocalSession>,
@@ -677,7 +664,6 @@ impl App {
                 proposal_title: String::new(),
                 proposal_body: text_editor::Content::new(),
                 quick_idea: text_editor::Content::new(),
-                note: String::new(),
             },
             project_dirs: Vec::new(),
             // An unreadable file is never overwritten at start.
@@ -700,24 +686,16 @@ impl App {
                 Page::Main
             },
             license_open: None,
-            expanded: None,
+            open_task: OpenTask::default(),
             confirm: None,
             collapsed: HashSet::from([Group::Closed]),
             sessions_open: true,
             members_open: false,
-            proposal_folded: false,
-            plan_folded: false,
-            task_page: None,
             picking: None,
             accept_return: None,
             noting_idea: None,
             handoffs: HashMap::new(),
             folder_dialog: false,
-            task_draft: None,
-            plan_draft: None,
-            open_md: OpenMarkdown::default(),
-            annotating: None,
-            show_resolved: false,
             banner: (!notices.is_empty()).then(|| notices.join("\n")),
             notice: None,
             local_sessions: Vec::new(),
@@ -824,7 +802,7 @@ impl App {
         }
         let body: Element<'_, Message> = match self.page {
             Page::FirstStart => settings_view::first_start(self),
-            Page::Main => match (&self.task_page, self.open()) {
+            Page::Main => match (&self.open_task.page, self.open()) {
                 (Some(TaskPage::Reading { part, .. }), Some((state, task))) => {
                     reading::page(self, state, task, *part)
                 }
@@ -874,8 +852,18 @@ impl App {
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
         let task = self.handle(message);
-        let settle = self.settle_task_page();
-        self.refresh_markdown();
+        let open = open_in(&self.rooms, &self.open_task).map(|(_, t)| t);
+        let settled = self.open_task.settle(open, self.page == Page::Main);
+        let open = open_in(&self.rooms, &self.open_task).map(|(_, t)| t);
+        self.open_task.refresh_markdown(open);
+        let settle = match settled {
+            Settled::Nothing => Task::none(),
+            Settled::Notice(text) => {
+                self.notify(text);
+                Task::none()
+            }
+            Settled::ReloadHistory { task, part } => self.history_request(task, part),
+        };
         Task::batch([task, settle])
     }
 
@@ -1034,11 +1022,11 @@ impl App {
                 Task::none()
             }
             Message::ToggleProposal => {
-                self.proposal_folded = !self.proposal_folded;
+                self.open_task.proposal_folded = !self.open_task.proposal_folded;
                 Task::none()
             }
             Message::TogglePlan => {
-                self.plan_folded = !self.plan_folded;
+                self.open_task.plan_folded = !self.open_task.plan_folded;
                 Task::none()
             }
             Message::Read(part) => self.read(part),
@@ -1204,13 +1192,13 @@ impl App {
                 match self.open().map(|(_, t)| (t.title.clone(), t.body.clone())) {
                     Some((title, body)) => self.begin_task_edit(title, &body),
                     None => {
-                        self.proposal_folded = false;
+                        self.open_task.proposal_folded = false;
                         tasks::reveal_task_editor()
                     }
                 }
             }
             Message::CancelEditTask => {
-                self.task_draft = None;
+                self.open_task.task_draft = None;
                 Task::none()
             }
             Message::CopyText(part) => {
@@ -1226,33 +1214,33 @@ impl App {
             Message::CopyCommand => self.copy_command(),
             Message::AcceptAndCopy(number) => self.accept_and_copy(number),
             Message::EditTitle(s) => {
-                if let Some(draft) = &mut self.task_draft {
+                if let Some(draft) = &mut self.open_task.task_draft {
                     draft.title = s;
                 }
                 Task::none()
             }
             Message::EditBody(action) => {
-                if let Some(draft) = &mut self.task_draft {
+                if let Some(draft) = &mut self.open_task.task_draft {
                     draft.body.perform(action);
                 }
                 Task::none()
             }
             Message::SaveTask => self.save_task(),
             Message::ProposeIdea => self.propose_idea(),
-            Message::TaskSaved(result) => self.task_saved(result),
+            Message::TaskSaved(room, number, result) => self.task_saved(room, number, result),
             Message::EditPlan => match self.open().map(|(_, t)| t.plan.clone()) {
                 Some(plan) => self.begin_plan_edit(&plan),
                 None => {
-                    self.plan_folded = false;
+                    self.open_task.plan_folded = false;
                     reveal_bottom("plan")
                 }
             },
             Message::CancelEditPlan => {
-                self.plan_draft = None;
+                self.open_task.plan_draft = None;
                 Task::none()
             }
             Message::PlanAction(action) => {
-                let Some(draft) = &mut self.plan_draft else {
+                let Some(draft) = &mut self.open_task.plan_draft else {
                     return Task::none();
                 };
                 // A growing plan editor would push its buttons below the list.
@@ -1265,7 +1253,7 @@ impl App {
                 }
             }
             Message::SavePlan => self.save_plan(),
-            Message::PlanSaved(result) => self.plan_saved(result),
+            Message::PlanSaved(room, number, result) => self.plan_saved(room, number, result),
             Message::OpenHistory(part) => self.open_history(part),
             Message::HistoryLoaded(n, part, result) => self.history_loaded(n, part, result),
             Message::SelectVersion(v) => self.select_version(v),
@@ -1274,30 +1262,32 @@ impl App {
             Message::SuggestionLoaded(id, result) => self.suggestion_loaded(id, result),
             Message::ApplySuggestion(id) => self.settle_suggestion(id, true),
             Message::DiscardSuggestion(id) => self.settle_suggestion(id, false),
-            Message::SuggestionApplied(result) => {
-                self.suggestion_settled(result, "Suggestion applied")
+            Message::SuggestionApplied(room, number, id, result) => {
+                self.suggestion_settled(room, number, id, result, "Suggestion applied")
             }
-            Message::SuggestionDiscarded(result) => {
-                self.suggestion_settled(result, "Suggestion discarded")
+            Message::SuggestionDiscarded(room, number, id, result) => {
+                self.suggestion_settled(room, number, id, result, "Suggestion discarded")
             }
             Message::Annotate(part, index) => self.annotate(part, index),
             Message::AnnotationAction(action) => self.annotation_action(action),
             Message::CancelAnnotation => {
-                self.annotating = None;
+                self.open_task.annotating = None;
                 Task::none()
             }
             Message::SaveAnnotation => self.save_annotation(),
-            Message::AnnotationSaved(result) => self.annotation_saved(result),
+            Message::AnnotationSaved(room, number, result) => {
+                self.annotation_saved(room, number, result)
+            }
             Message::ResolveAnnotation(id, resolved) => self.resolve_annotation(id, resolved),
             Message::ToggleResolved => {
-                self.show_resolved = !self.show_resolved;
+                self.open_task.show_resolved = !self.open_task.show_resolved;
                 Task::none()
             }
             Message::SetPriority(priority) => self.set_priority(priority),
             Message::AddWait(n) => self.set_waits(|w| w.push(n)),
             Message::RemoveWait(n) => self.set_waits(|w| w.retain(|x| *x != n)),
             Message::Decide(number, Decision::Accept)
-                if self.expanded == Some(Expanded::Task(number)) =>
+                if self.open_task.task().is_some_and(|(_, n)| n == number) =>
             {
                 self.accept_open(number)
             }
@@ -1313,11 +1303,11 @@ impl App {
             }
             Message::Unclaim(number) => self.unclaim(number),
             Message::NoteInput(s) => {
-                self.forms.note = s;
+                self.open_task.note = s;
                 Task::none()
             }
             Message::AddNote => self.add_note(),
-            Message::NoteAdded(result) => self.note_added(result),
+            Message::NoteAdded(room, number, result) => self.note_added(room, number, result),
         }
     }
 
@@ -1458,14 +1448,9 @@ impl App {
             .is_some_and(|name| !self.wsl.iter().any(|d| d.name.eq_ignore_ascii_case(name)))
     }
 
-    /// The selected room and the open task.
+    /// The open task and its room.
     fn open(&self) -> Option<(&RoomState, &RoomTask)> {
-        let Some(Expanded::Task(number)) = self.expanded else {
-            return None;
-        };
-        let state = self.selected_state()?;
-        let task = state.task(number)?;
-        Some((state, task))
+        open_in(&self.rooms, &self.open_task)
     }
 
     /// Whether `task` of `room` was approved a moment ago and waits for its build claim.
@@ -1720,13 +1705,6 @@ impl App {
         }
     }
 
-    /// Re-parses the open task's details, plan and notes where their text changed.
-    fn refresh_markdown(&mut self) {
-        let mut md = std::mem::take(&mut self.open_md);
-        md.sync(self.open().map(|(_, task)| task));
-        self.open_md = md;
-    }
-
     // ---- publishing -----------------------------------------------------------------------
 
     /// Sends each room the local sessions running in the repos shared with it, when that list
@@ -1759,6 +1737,14 @@ impl App {
 }
 
 /// The app's keyboard shortcuts, from key presses no widget took.
+/// The task `open` holds open and its room, as `rooms` has them. The opened room is the selected
+/// one: selecting another closes the task.
+fn open_in<'a>(rooms: &'a Rooms, open: &OpenTask) -> Option<(&'a RoomState, &'a RoomTask)> {
+    let (room, number) = open.task()?;
+    let state = rooms.state(room)?;
+    Some((state, state.task(number)?))
+}
+
 fn key_message(event: keyboard::Event) -> Option<Message> {
     let keyboard::Event::KeyPressed { key, modifiers, .. } = event else {
         return None;

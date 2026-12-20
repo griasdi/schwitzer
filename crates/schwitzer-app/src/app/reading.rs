@@ -35,13 +35,13 @@ pub fn annotated<'a>(
     part: Part,
 ) -> Element<'a, Message> {
     let settings = theme::task_markdown(&app.theme);
-    let blocks = &app.open_md.part(part).blocks;
+    let blocks = &app.open_task.md.part(part).blocks;
     let shown: Vec<&Annotation> = task
         .annotations
         .iter()
         .filter(|a| a.part == part && !a.resolved)
         .collect();
-    let draft = app.annotating.as_ref().filter(|d| d.part == part);
+    let draft = app.open_task.annotating.as_ref().filter(|d| d.part == part);
     let editable = task.is_open();
     let mut placed = vec![false; shown.len()];
     let mut draft_placed = false;
@@ -67,7 +67,7 @@ pub fn annotated<'a>(
         let view = view.map(Message::OpenLink);
         let view: Element<'a, Message> = if editable {
             let framed = row![container(view).width(Length::Fill), Space::new().width(32)];
-            if app.annotating.is_none() {
+            if app.open_task.annotating.is_none() {
                 // 24 px, so it keeps its 16 px glyph beside a single line of text.
                 let button = id_button(
                     format!("comment-{}-{i}", logic::part_name(part)),
@@ -163,12 +163,12 @@ pub fn annotated<'a>(
             format!("toggle-resolved-{}", logic::part_name(part)),
             "Resolved comments",
             resolved.len(),
-            app.show_resolved,
+            app.open_task.show_resolved,
             Message::ToggleResolved,
             None,
         )]
         .spacing(SP_2);
-        if app.show_resolved {
+        if app.open_task.show_resolved {
             for a in resolved {
                 fold = fold.push(well(&a.quote));
                 fold = fold.push(comment_card(app, state, a));

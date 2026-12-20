@@ -35,7 +35,7 @@ pub fn view<'a>(app: &'a App, state: &'a RoomState, project: &'a Project) -> Ele
             let mut slabs = column![group_header(group, tasks.len(), open)].spacing(SP_1);
             if open {
                 if matches!(group, Group::Proposals | Group::Ideas)
-                    && app.expanded
+                    && app.open_task.expanded()
                         == Some(Expanded::New {
                             idea: group == Group::Ideas,
                         })
@@ -44,11 +44,13 @@ pub fn view<'a>(app: &'a App, state: &'a RoomState, project: &'a Project) -> Ele
                         slabs.push(task_view::new_task(app, group == Group::Ideas, size.height));
                 }
                 for task in tasks {
-                    slabs = slabs.push(if app.expanded == Some(Expanded::Task(task.number)) {
-                        task_view::view(app, state, task, size.height)
-                    } else {
-                        task_row(app, state, task)
-                    });
+                    slabs = slabs.push(
+                        if app.open_task.expanded() == Some(Expanded::Task(task.number)) {
+                            task_view::view(app, state, task, size.height)
+                        } else {
+                            task_row(app, state, task)
+                        },
+                    );
                 }
             }
             list = list.push(slabs);

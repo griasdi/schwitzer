@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use super::list::reveal;
 use super::logic::Group;
+use super::open_task::Restored;
 use super::{App, Expanded, Forms, Message, Page, TaskDraft};
 use crate::update;
 
@@ -86,6 +87,9 @@ pub struct Resume {
     pub forms: Forms,
     pub task_draft: Option<(String, Text)>,
     pub plan_draft: Option<Text>,
+    /// The open task's note field; empty in a file from a version that kept it in `forms`.
+    #[serde(default)]
+    pub note: String,
     /// Widget id of the focused input, one of [`FOCUSABLE`].
     pub focus: Option<String>,
     /// The window's place; `None` in a file from a version without it.
@@ -306,7 +310,7 @@ impl App {
             self.resume_focus = None;
             return Task::none();
         }
-        let target = pending.focus.or(match self.expanded {
+        let target = pending.focus.or(match self.open_task.expanded() {
             Some(Expanded::Task(_)) => Some("open-task"),
             Some(Expanded::New { .. }) => Some("new-task"),
             None => None,
@@ -331,7 +335,7 @@ impl App {
                 tasks.push(operation::move_cursor_to_end(id));
             }
         }
-        match self.expanded {
+        match self.open_task.expanded() {
             Some(Expanded::Task(_)) => tasks.push(reveal("open-task")),
             Some(Expanded::New { .. }) => tasks.push(reveal("new-task")),
             None => {}
@@ -346,18 +350,20 @@ impl App {
             written_ms: now_ms(),
             page: self.page,
             selected: self.selected,
-            expanded: self.expanded,
+            expanded: self.open_task.expanded(),
             collapsed: self.collapsed.iter().copied().collect(),
             sessions_open: self.sessions_open,
             members_open: self.members_open,
-            proposal_folded: self.proposal_folded,
-            plan_folded: self.plan_folded,
+            proposal_folded: self.open_task.proposal_folded,
+            plan_folded: self.open_task.plan_folded,
             forms: self.forms.clone(),
             task_draft: self
+                .open_task
                 .task_draft
                 .as_ref()
                 .map(|draft| (draft.title.clone(), Text::of(&draft.body))),
-            plan_draft: self.plan_draft.as_ref().map(Text::of),
+            plan_draft: self.open_task.plan_draft.as_ref().map(Text::of),
+            note: self.open_task.note.clone(),
             focus: focus
                 .and_then(|id| FOCUSABLE.into_iter().find(|f| *id == Id::new(f)))
                 .map(str::to_owned),
@@ -389,14 +395,20 @@ impl App {
         if let Some(room) = joined {
             // Not `select`, which drops the drafts.
             self.selected = Some(room);
-            self.expanded = r.expanded;
-            self.proposal_folded = r.proposal_folded;
-            self.plan_folded = r.plan_folded;
-            self.task_draft = r.task_draft.map(|(title, body)| TaskDraft {
-                title,
-                body: body.content(),
-            });
-            self.plan_draft = r.plan_draft.as_ref().map(Text::content);
+            self.open_task.restore(
+                room,
+                Restored {
+                    expanded: r.expanded,
+                    proposal_folded: r.proposal_folded,
+                    plan_folded: r.plan_folded,
+                    task_draft: r.task_draft.map(|(title, body)| TaskDraft {
+                        title,
+                        body: body.content(),
+                    }),
+                    plan_draft: r.plan_draft.as_ref().map(Text::content),
+                    note: r.note,
+                },
+            );
             self.sync_project_form();
         }
         if self.page == Page::FirstStart
@@ -417,7 +429,7 @@ impl App {
         let focus = r
             .focus
             .and_then(|f| FOCUSABLE.into_iter().find(|id| *id == f));
-        if focus.is_some() || self.expanded.is_some() {
+        if focus.is_some() || self.open_task.expanded().is_some() {
             self.resume_focus = Some(PendingFocus {
                 focus,
                 until_ms: now_ms() + FOCUS_WAIT_MS,
@@ -472,10 +484,10 @@ mod tests {
                 proposal_title: "Restart test".to_owned(),
                 proposal_body: text("hello\nworld", 1, 2, None).content(),
                 quick_idea: text_editor::Content::new(),
-                note: "half a note".to_owned(),
             },
             task_draft: Some(("Title".to_owned(), text("body", 0, 4, Some((0, 1))))),
             plan_draft: None,
+            note: "half a note".into(),
             focus: Some("proposal-body".to_owned()),
             placement: Some(Placement {
                 position: Some((-8.0, 120.5)),
@@ -517,6 +529,11 @@ mod tests {
         fields.remove("proposal_folded");
         fields.remove("plan_folded");
         fields.remove("first_start");
+        fields.remove("note");
+        fields["forms"]
+            .as_object_mut()
+            .unwrap()
+            .insert("note".to_owned(), serde_json::json!("an old note"));
         fields.insert("chosen_projects".to_owned(), serde_json::json!([]));
         fields["forms"].as_object_mut().unwrap().remove("mcp_port");
         std::fs::write(dir.path().join(FILE), old.to_string()).unwrap();
@@ -528,6 +545,7 @@ mod tests {
                 members_open: false,
                 proposal_folded: false,
                 plan_folded: false,
+                note: String::new(),
                 forms: Forms {
                     mcp_port: String::new(),
                     ..resume(now).forms
