@@ -1554,6 +1554,9 @@ impl ServerHandler for Tools {
 }
 
 #[cfg(test)]
+mod live;
+
+#[cfg(test)]
 mod tests {
     use schwitzer_proto::{ClaimToken, Note};
 
